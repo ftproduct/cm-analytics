@@ -23,6 +23,11 @@ function check(name, fn) {
   checks++;
   console.log(`  ok  ${name}`);
 }
+async function checkAsync(name, fn) {
+  await fn();
+  checks++;
+  console.log(`  ok  ${name}`);
+}
 
 console.log('\nschema');
 check('config/schema.json parses and every identifier is safe', () => {
@@ -644,8 +649,6 @@ async function snapshotChecks() {
 
   bidsParityChecks();
   exportChecks();
-
-  console.log(`\n${checks} checks passed\n`);
 }
 
 function bidsParityChecks() {
@@ -757,8 +760,8 @@ function exportChecks() {
 // 401 behind it, or a greyed-out button over an endpoint that would have
 // allowed you through.
 // ---------------------------------------------------------------------------
-console.log('\naccess control');
-{
+async function accessControlChecks() {
+  console.log('\naccess control');
   const auth = require('../api/_auth.js');
   const AUTH_ENV = [
     'SESSION_SECRET', 'GOOGLE_OAUTH_CLIENT_ID', 'BASIC_AUTH_USER',
@@ -789,25 +792,25 @@ console.log('\naccess control');
   const SHARED = { BASIC_AUTH_USER: 'ft', BASIC_AUTH_PASSWORD: 'pw', SESSION_SECRET: 's'.repeat(32) };
 
   try {
-    check('with only a shared password, holding it is admin', () => {
+    await checkAsync('with only a shared password, holding it is admin', async () => {
       only(SHARED);
-      const id = auth.resolveIdentity(basicReq('ft', 'pw'));
+      const id = await auth.resolveIdentity(basicReq('ft', 'pw'));
       assert.strictEqual(id.authenticated, true);
       assert.strictEqual(id.role, 'admin', 'the shared password must grant admin when there is no OAuth');
       assert.ok(auth.requireAdmin(basicReq('ft', 'pw'), fakeRes()), 'requireAdmin must accept the shared password');
     });
 
-    check('a wrong shared password is nobody', () => {
+    await checkAsync('a wrong shared password is nobody', async () => {
       only(SHARED);
-      assert.strictEqual(auth.resolveIdentity(basicReq('ft', 'nope')).role, 'anonymous');
+      assert.strictEqual((await auth.resolveIdentity(basicReq('ft', 'nope'))).role, 'anonymous');
       const res = fakeRes();
       assert.strictEqual(auth.requireAdmin(basicReq('ft', 'nope'), res), null);
       assert.strictEqual(res.code, 401);
     });
 
-    check('once OAuth is configured the shared password drops to viewer', () => {
+    await checkAsync('once OAuth is configured the shared password drops to viewer', async () => {
       only({ ...SHARED, GOOGLE_OAUTH_CLIENT_ID: 'client', ADMIN_EMAILS: 'someone@freighttiger.com' });
-      assert.strictEqual(auth.resolveIdentity(basicReq('ft', 'pw')).role, 'viewer');
+      assert.strictEqual((await auth.resolveIdentity(basicReq('ft', 'pw'))).role, 'viewer');
       assert.strictEqual(auth.requireAdmin(basicReq('ft', 'pw'), fakeRes()), null);
     });
   } finally {
@@ -1050,6 +1053,367 @@ async function assistantChecks() {
   }
 }
 
-assistantChecks()
+// ---------------------------------------------------------------------------
+// CM dashboard embed (Clerk)
+//
+// The dashboard can be framed by the CM dashboard and signed in with a Clerk
+// session token. Everything here is off unless CLERK_ISSUER is set, so the first
+// group asserts the existing behaviour is untouched; the rest drive the token
+// checks in api/_clerk.js and their Web Crypto twin in middleware.js with the
+// same tokens, signed by a throw-away RSA key behind a stubbed JWKS endpoint.
+// ---------------------------------------------------------------------------
+async function embedChecks() {
+  console.log('\nCM dashboard embed (Clerk)');
+  const nodeCrypto = require('crypto');
+  const auth = require('../api/_auth.js');
+  const clerk = require('../api/_clerk.js');
+
+  const ENV = ['CLERK_ISSUER', 'ALLOWED_EMAIL_DOMAIN', 'SESSION_SECRET', 'BASIC_AUTH_USER', 'BASIC_AUTH_PASSWORD',
+    'GOOGLE_OAUTH_CLIENT_ID', 'ADMIN_EMAILS', 'MA_DEV_ALLOW_ANONYMOUS', 'VERCEL', 'CRON_SECRET'];
+  const savedEnv = Object.fromEntries(ENV.map(k => [k, process.env[k]]));
+  const realFetch = global.fetch;
+  const only = env => {
+    for (const k of ENV) delete process.env[k];
+    Object.assign(process.env, env);
+    clerk.resetCache();
+  };
+
+  const ISS = 'https://clerk.example.test';
+  const KID = 'ins_test_key';
+  const SECRET = 's'.repeat(40);
+  const pair = nodeCrypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const stranger = nodeCrypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...pair.publicKey.export({ format: 'jwk' }), kid: KID, use: 'sig', alg: 'RS256' };
+
+  let jwksFetches = 0;
+  let jwksDown = false;
+  global.fetch = async url => {
+    if (String(url) !== `${ISS}/.well-known/jwks.json`) throw new Error('unexpected fetch ' + url);
+    jwksFetches++;
+    if (jwksDown) throw new Error('issuer unreachable');
+    return { ok: true, json: async () => ({ keys: [jwk] }) };
+  };
+
+  const b64 = v => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
+  const now = () => Math.floor(Date.now() / 1000);
+  const claims = (over = {}) => ({ iss: ISS, sub: 'user_1', email: 'Asha@FreightTiger.com', exp: now() + 60, ...over });
+  const mint = (payload, { kid = KID, alg = 'RS256', key = pair.privateKey } = {}) => {
+    const head = b64({ alg, typ: 'JWT', kid });
+    const body = b64(payload);
+    const sig = alg === 'RS256'
+      ? nodeCrypto.sign('RSA-SHA256', Buffer.from(`${head}.${body}`), key).toString('base64url')
+      : 'c2lnbmF0dXJl';
+    return `${head}.${body}.${sig}`;
+  };
+  const GOOD = () => mint(claims());
+
+  const fakeRes = () => {
+    const r = { code: null, body: null, headers: {} };
+    r.status = c => { r.code = c; return r; };
+    r.json = b => { r.body = b; return r; };
+    r.setHeader = (k, v) => { r.headers[k] = v; };
+    return r;
+  };
+  const bearerReq = token => ({ headers: { authorization: `Bearer ${token}` } });
+  const cookieOf = setCookie => /^ma_session=[^;]+/.exec(setCookie)[0];
+
+  // The Edge middleware is an ES module that only Vercel can load, so evaluate
+  // its source as a function here.
+  const loadMiddleware = () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'middleware.js'), 'utf8')
+      .replace('export const config', 'const config')
+      .replace('export default async function middleware', 'async function middleware');
+    return new Function('process', 'crypto', 'fetch', 'Response', 'AbortSignal', 'TextEncoder', 'TextDecoder', 'atob', 'URL',
+      `${src}\nreturn { middleware, config };`)(
+      process, nodeCrypto.webcrypto, (...a) => global.fetch(...a), Response, AbortSignal, TextEncoder, TextDecoder, atob, URL);
+  };
+  const mw = (url, { method = 'GET', headers = {} } = {}) => new Request(url, { method, headers });
+  const SITE = 'https://analytics.example.test';
+  const BASIC = { BASIC_AUTH_USER: 'ft', BASIC_AUTH_PASSWORD: 'pw', SESSION_SECRET: SECRET };
+  const EMBED_ON = { ...BASIC, CLERK_ISSUER: ISS };
+
+  try {
+    // ---- nothing changes while CLERK_ISSUER is unset -----------------------
+    await checkAsync('off by default: a Clerk token is ignored and nothing is fetched', async () => {
+      only(BASIC);
+      const before = jwksFetches;
+      assert.strictEqual(clerk.isConfigured(), false);
+      assert.strictEqual(await clerk.verifyClerkToken(GOOD()), null);
+      const res = fakeRes();
+      assert.strictEqual(await auth.requireAccess(bearerReq(GOOD()), res), null, 'a Bearer token must not open the API');
+      assert.strictEqual(res.code, 401);
+      assert.strictEqual((await auth.resolveIdentity(bearerReq(GOOD()))).authenticated, false);
+      assert.strictEqual(jwksFetches, before, 'the issuer must not be contacted while the feature is off');
+    });
+
+    await checkAsync('off by default: the middleware gate is the same Basic Auth prompt', async () => {
+      only(BASIC);
+      const { middleware } = loadMiddleware();
+      const denied = await middleware(mw(`${SITE}/?embed=1&clerkToken=${GOOD()}`));
+      assert.strictEqual(denied.status, 401);
+      assert.match(denied.headers.get('WWW-Authenticate'), /^Basic realm=/);
+      const basic = 'Basic ' + Buffer.from('ft:pw').toString('base64');
+      assert.strictEqual(await middleware(mw(`${SITE}/`, { headers: { authorization: basic } })), undefined);
+      assert.strictEqual(await middleware(mw(`${SITE}/api/health`)), undefined);
+      only({ ...BASIC, CRON_SECRET: 'cron' });
+      assert.strictEqual(await middleware(mw(`${SITE}/api/sync`, { method: 'POST', headers: { authorization: 'Bearer cron' } })), undefined);
+      only({});
+      assert.strictEqual(await loadMiddleware().middleware(mw(`${SITE}/`)), undefined, 'no Basic Auth configured: still open');
+    });
+
+    // ---- token verification (api/_clerk.js) --------------------------------
+    await checkAsync('a valid token yields the lower-cased email', async () => {
+      only(EMBED_ON);
+      const id = await clerk.verifyClerkToken(GOOD());
+      assert.strictEqual(id.email, 'asha@freighttiger.com');
+      assert.strictEqual(id.sub, 'user_1');
+    });
+
+    await checkAsync('the signing key is fetched once and cached', async () => {
+      only(EMBED_ON);
+      const before = jwksFetches;
+      await clerk.verifyClerkToken(GOOD());
+      await clerk.verifyClerkToken(GOOD());
+      assert.strictEqual(jwksFetches - before, 1);
+    });
+
+    await checkAsync('every way a token can be wrong is refused', async () => {
+      only(EMBED_ON);
+      const refuse = async (label, token) =>
+        assert.strictEqual(await clerk.verifyClerkToken(token), null, label);
+      await refuse('expired', mint(claims({ exp: now() - 60 })));
+      await refuse('not yet valid', mint(claims({ nbf: now() + 600 })));
+      await refuse('wrong issuer', mint(claims({ iss: 'https://clerk.evil.test' })));
+      await refuse('no email', mint(claims({ email: undefined })));
+      await refuse('wrong domain', mint(claims({ email: 'x@example.com' })));
+      await refuse('domain suffix trick', mint(claims({ email: 'x@evilfreighttiger.com' })));
+      await refuse('two @ signs', mint(claims({ email: 'a@b@freighttiger.com' })));
+      await refuse('no exp', mint(claims({ exp: undefined })));
+      await refuse('signed by another key', mint(claims(), { key: stranger.privateKey }));
+      await refuse('alg none', mint(claims(), { alg: 'none' }));
+      await refuse('alg HS256', mint(claims(), { alg: 'HS256' }));
+      await refuse('no kid match', mint(claims(), { kid: 'someone_else' }));
+      await refuse('payload tampered', (() => { const [h, , s] = GOOD().split('.'); return `${h}.${b64(claims({ email: 'boss@freighttiger.com', exp: now() + 9999 }))}.${s}`; })());
+      await refuse('not a jwt', 'abc.def');
+      await refuse('empty', '');
+      await refuse('oversized', 'a'.repeat(9000));
+      await refuse('undefined', undefined);
+    });
+
+    await checkAsync('the allowed domain follows ALLOWED_EMAIL_DOMAIN', async () => {
+      only({ ...EMBED_ON, ALLOWED_EMAIL_DOMAIN: 'example.com' });
+      assert.strictEqual(await clerk.verifyClerkToken(GOOD()), null);
+      assert.strictEqual((await clerk.verifyClerkToken(mint(claims({ email: 'x@example.com' })))).email, 'x@example.com');
+    });
+
+    await checkAsync('junk key ids cannot make the server hammer the issuer', async () => {
+      only(EMBED_ON);
+      await clerk.verifyClerkToken(GOOD());
+      const before = jwksFetches;
+      for (let i = 0; i < 6; i++) await clerk.verifyClerkToken(mint(claims(), { kid: 'junk' + i }));
+      assert.ok(jwksFetches - before <= 1, `${jwksFetches - before} refetches for six junk tokens`);
+    });
+
+    await checkAsync('an unreachable issuer refuses the token instead of throwing', async () => {
+      only(EMBED_ON);
+      jwksDown = true;
+      try { assert.strictEqual(await clerk.verifyClerkToken(GOOD()), null); } finally { jwksDown = false; }
+    });
+
+    await checkAsync('the issuer must be https (or a local stub)', async () => {
+      for (const [value, ok] of [['http://clerk.example.test', false], ['ftp://x', false], ['clerk.example.test', false],
+        ['http://localhost:3000', true], [ISS + '/', true]]) {
+        only({ CLERK_ISSUER: value });
+        assert.strictEqual(clerk.isConfigured(), ok, value);
+      }
+    });
+
+    // ---- the API ------------------------------------------------------------
+    await checkAsync('a valid Bearer token opens the API as a viewer; a bad one does not', async () => {
+      only(EMBED_ON);
+      const principal = await auth.requireAccess(bearerReq(GOOD()), fakeRes());
+      assert.strictEqual(principal.email, 'asha@freighttiger.com');
+      assert.strictEqual(principal.clerk, true);
+      const id = await auth.resolveIdentity(bearerReq(GOOD()));
+      assert.deepStrictEqual([id.authenticated, id.role, id.clerk], [true, 'viewer', true]);
+      const res = fakeRes();
+      assert.strictEqual(await auth.requireAccess(bearerReq(mint(claims({ exp: now() - 60 }))), res), null);
+      assert.strictEqual(res.code, 401);
+      assert.strictEqual(await auth.requireAdmin(bearerReq(GOOD()), fakeRes()), null, 'a Bearer token is never admin');
+    });
+
+    await checkAsync('the shared Basic password still works beside the embed, as before', async () => {
+      only(EMBED_ON);
+      const basic = { headers: { authorization: 'Basic ' + Buffer.from('ft:pw').toString('base64') } };
+      assert.strictEqual((await auth.requireAccess(basic, fakeRes())).basic, true);
+      assert.strictEqual((await auth.resolveIdentity(basic)).role, 'admin');
+      assert.ok(auth.requireAdmin(basic, fakeRes()));
+    });
+
+    await checkAsync('an embed session is read-only; a Google session is admin exactly as before', async () => {
+      only({ ...EMBED_ON, ADMIN_EMAILS: 'asha@freighttiger.com' });
+      const embed = { headers: { cookie: cookieOf(auth.makeEmbedSessionCookie('asha@freighttiger.com', SECRET)) } };
+      assert.strictEqual((await auth.resolveIdentity(embed)).role, 'viewer', 'even when listed in ADMIN_EMAILS');
+      assert.ok(await auth.requireAccess(embed, fakeRes()), 'the embed session can read');
+      const res = fakeRes();
+      assert.strictEqual(auth.requireAdmin(embed, res), null);
+      assert.strictEqual(res.code, 403);
+      const google = { headers: { cookie: cookieOf(auth.makeSessionCookie('asha@freighttiger.com', SECRET)) } };
+      assert.strictEqual((await auth.resolveIdentity(google)).role, 'admin');
+      assert.ok(auth.requireAdmin(google, fakeRes()));
+    });
+
+    check('the embed cookie is cross-site and short-lived; the Google one is untouched', () => {
+      const embed = auth.makeEmbedSessionCookie('a@freighttiger.com', SECRET);
+      assert.match(embed, /HttpOnly; Secure; SameSite=None; Path=\/; Max-Age=3600$/);
+      assert.match(auth.makeEmbedSessionCookie('a@freighttiger.com', SECRET, { crossSite: false }), /SameSite=Lax/);
+      assert.match(auth.makeSessionCookie('a@freighttiger.com', SECRET), /SameSite=Lax; Path=\/; Max-Age=2592000$/);
+      const payload = JSON.parse(Buffer.from(cookieOf(embed).split('=')[1].split('.')[0], 'base64url').toString());
+      assert.strictEqual(payload.clerk, true);
+      assert.ok(!('clerk' in JSON.parse(Buffer.from(cookieOf(auth.makeSessionCookie('a@freighttiger.com', SECRET)).split('=')[1].split('.')[0], 'base64url').toString())));
+    });
+
+    await checkAsync('the exchange endpoint turns a token into a session, and only a good one', async () => {
+      const handler = require('../api/auth/clerk-embed.js');
+      only(EMBED_ON);
+      let res = fakeRes();
+      await handler({ method: 'POST', query: { embed: '1' }, body: { token: GOOD(), embed: true } }, res);
+      assert.strictEqual(res.code, 200);
+      assert.strictEqual(res.body.email, 'asha@freighttiger.com');
+      assert.match(res.headers['Set-Cookie'], /SameSite=None/);
+      assert.strictEqual(auth.getSession({ headers: { cookie: cookieOf(res.headers['Set-Cookie']) } }).clerk, true);
+
+      res = fakeRes();
+      await handler({ method: 'POST', body: JSON.stringify({ token: GOOD() }) }, res);
+      assert.strictEqual(res.code, 200);
+      assert.match(res.headers['Set-Cookie'], /SameSite=Lax/, 'no embed flag, no cross-site cookie');
+
+      res = fakeRes();
+      await handler({ method: 'POST', body: { token: mint(claims({ email: 'x@example.com' })) } }, res);
+      assert.strictEqual(res.code, 401);
+      assert.strictEqual(res.headers['Set-Cookie'], undefined);
+
+      res = fakeRes();
+      await handler({ method: 'GET' }, res);
+      assert.strictEqual(res.code, 405);
+
+      only(BASIC);
+      res = fakeRes();
+      await handler({ method: 'POST', body: { token: GOOD() } }, res);
+      assert.strictEqual(res.code, 501, 'not configured');
+
+      only({ CLERK_ISSUER: ISS });
+      res = fakeRes();
+      await handler({ method: 'POST', body: { token: GOOD() } }, res);
+      assert.strictEqual(res.code, 503, 'no SESSION_SECRET to sign with');
+    });
+
+    // ---- middleware (Edge, Web Crypto) ---------------------------------------
+    await checkAsync('middleware: a valid token skips the Basic prompt for a page load', async () => {
+      only(EMBED_ON);
+      const { middleware } = loadMiddleware();
+      assert.strictEqual(await middleware(mw(`${SITE}/?embed=1&clerkToken=${GOOD()}`)), undefined);
+      assert.strictEqual(await middleware(mw(`${SITE}/?embed=1&clerkToken=${mint(claims({ exp: now() - 60 }))}`)).then(r => r.status), 401);
+      assert.strictEqual((await middleware(mw(`${SITE}/?embed=1&clerkToken=${mint(claims({ email: 'x@example.com' }))}`))).status, 401);
+      assert.strictEqual((await middleware(mw(`${SITE}/?clerkToken=${mint(claims(), { key: stranger.privateKey })}`))).status, 401);
+      assert.strictEqual((await middleware(mw(`${SITE}/?clerkToken=garbage`))).status, 401);
+    });
+
+    await checkAsync('middleware: its scripts and styles pass on the page\'s Referer, other origins do not', async () => {
+      only(EMBED_ON);
+      const { middleware } = loadMiddleware();
+      const ref = `${SITE}/?embed=1&clerkToken=${GOOD()}`;
+      assert.strictEqual(await middleware(mw(`${SITE}/app.js`, { headers: { referer: ref } })), undefined);
+      const foreign = `https://evil.example.test/?clerkToken=${GOOD()}`;
+      assert.strictEqual((await middleware(mw(`${SITE}/app.js`, { headers: { referer: foreign } }))).status, 401);
+      assert.strictEqual((await middleware(mw(`${SITE}/app.js`, { headers: { referer: 'not a url' } }))).status, 401);
+    });
+
+    await checkAsync('middleware: API calls pass on a Bearer token; a URL token alone never opens a POST', async () => {
+      only(EMBED_ON);
+      const { middleware } = loadMiddleware();
+      const post = (headers, query = '') => mw(`${SITE}/api/metrics${query}`, { method: 'POST', headers });
+      assert.strictEqual(await middleware(post({ authorization: `Bearer ${GOOD()}` })), undefined);
+      assert.strictEqual((await middleware(post({ authorization: `Bearer ${mint(claims({ exp: now() - 60 }))}` }))).status, 401);
+      assert.strictEqual((await middleware(post({}, `?clerkToken=${GOOD()}`))).status, 401);
+      assert.strictEqual((await middleware(post({ referer: `${SITE}/?clerkToken=${GOOD()}` }))).status, 401);
+    });
+
+    await checkAsync('middleware: only a Clerk-issued session cookie skips the prompt', async () => {
+      only(EMBED_ON);
+      const { middleware } = loadMiddleware();
+      const withCookie = c => mw(`${SITE}/`, { headers: { cookie: `other=1; ${c}` } });
+      const embedCookie = cookieOf(auth.makeEmbedSessionCookie('asha@freighttiger.com', SECRET));
+      assert.strictEqual(await middleware(withCookie(embedCookie)), undefined);
+      const googleCookie = cookieOf(auth.makeSessionCookie('asha@freighttiger.com', SECRET));
+      assert.strictEqual((await middleware(withCookie(googleCookie))).status, 401, 'a Google session still sees the Basic prompt');
+      const [body, sig] = embedCookie.split('=')[1].split('.');
+      const forged = `ma_session=${b64({ email: 'boss@freighttiger.com', exp: now() + 9999, clerk: true })}.${sig}`;
+      assert.strictEqual((await middleware(withCookie(forged))).status, 401, 'forged payload');
+      const wrongSecret = cookieOf(auth.makeEmbedSessionCookie('asha@freighttiger.com', 'x'.repeat(40)));
+      assert.strictEqual((await middleware(withCookie(wrongSecret))).status, 401, 'signed with another secret');
+      const expired = (() => {
+        const payload = b64({ email: 'a@freighttiger.com', exp: now() - 10, clerk: true });
+        const mac = nodeCrypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
+        return `ma_session=${payload}.${mac}`;
+      })();
+      assert.strictEqual((await middleware(withCookie(expired))).status, 401, 'expired');
+      only({ ...BASIC });
+      assert.strictEqual((await loadMiddleware().middleware(withCookie(embedCookie))).status, 401, 'feature off: cookie ignored');
+    });
+
+    await checkAsync('the dev server applies the same rule as the middleware', async () => {
+      only(EMBED_ON);
+      const nodeReq = (headers, host = 'localhost:3000') => ({ headers: { host, ...headers } });
+      const url = q => new URL(`http://localhost:3000/${q}`);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({}), url(`?clerkToken=${GOOD()}`)), true);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({ authorization: `Bearer ${GOOD()}` }), url('')), true);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({ referer: `http://localhost:3000/?clerkToken=${GOOD()}` }), url('app.js')), true);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({ referer: `http://evil.test/?clerkToken=${GOOD()}` }), url('app.js')), false);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({ cookie: cookieOf(auth.makeEmbedSessionCookie('a@freighttiger.com', SECRET)) }), url('')), true);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({ cookie: cookieOf(auth.makeSessionCookie('a@freighttiger.com', SECRET)) }), url('')), false);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({}), url('?clerkToken=junk')), false);
+      only(BASIC);
+      assert.strictEqual(await auth.embedCredentialsValid(nodeReq({}), url(`?clerkToken=${GOOD()}`)), false);
+    });
+  } finally {
+    global.fetch = realFetch;
+    for (const k of ENV) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    clerk.resetCache();
+  }
+
+  // ---- static config and browser code ---------------------------------------
+  check('vercel.json lets the CM dashboard frame the app and keeps every other header', () => {
+    const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'vercel.json'), 'utf8'));
+    const all = Object.fromEntries(cfg.headers[0].headers.map(h => [h.key, h.value]));
+    assert.ok(!('X-Frame-Options' in all), 'X-Frame-Options would block the embed');
+    assert.match(all['Content-Security-Policy'], /^frame-ancestors 'self' https:\/\/\*\.freighttiger\.com /);
+    assert.ok(!/frame-ancestors[^;]*(\*\s|\*$| https:\/\/\*(\s|$))/.test(all['Content-Security-Policy']), 'no wildcard host');
+    assert.strictEqual(all['X-Content-Type-Options'], 'nosniff');
+    assert.strictEqual(all['Referrer-Policy'], 'strict-origin-when-cross-origin');
+    assert.deepStrictEqual(cfg.headers[1], { source: '/api/(.*)', headers: [{ key: 'Cache-Control', value: 'no-store' }] });
+  });
+
+  check('the page drops the token from its URL, sends it as a Bearer header, and keeps embed=1', () => {
+    const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+    const chat = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat.js'), 'utf8');
+    assert.ok(/bootParams\.delete\('clerkToken'\)/.test(app) && /history\.replaceState/.test(app), 'token must leave the URL');
+    assert.ok(/if \(EMBED\) p\.set\('embed', '1'\)/.test(app), 'writeUrl must keep embed=1 so a reload still frames');
+    assert.ok(/Bearer ' \+ clerkToken/.test(app));
+    assert.ok(/e\.source !== window\.parent/.test(app), 'only the parent frame may hand over a token');
+    assert.ok(/CM_CLERK_TOKEN/.test(app));
+    assert.ok(/EMBED\) throw new Error/.test(app), 'a 401 must not navigate the iframe to the sign-in page');
+    assert.ok(!/\bfetch\('\/api\/(metrics|meta|filters|sync|sql|export|auth\/me)/.test(app), 'every API call must go through apiFetch');
+    assert.ok(/authInit\(/.test(chat) && !/fetch\('\/api\/ask'\)/.test(chat), 'chat calls must carry the token');
+  });
+}
+
+accessControlChecks()
+  .then(assistantChecks)
   .then(snapshotChecks)
+  .then(embedChecks)
+  .then(() => console.log(`\n${checks} checks passed\n`))
   .catch(e => { console.error('\n' + e.stack); process.exit(1); });

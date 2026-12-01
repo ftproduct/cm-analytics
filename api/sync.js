@@ -44,7 +44,7 @@ module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'GET') {
-    if (!requireAccess(req, res)) return;
+    if (!(await requireAccess(req, res))) return;
     res.status(200).json(status(await store.readMeta()));
     return;
   }

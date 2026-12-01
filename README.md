@@ -53,7 +53,8 @@ the engineering hub at the repository root.
 | `SESSION_SECRET` | sign-in | Any long random string. `openssl rand -base64 32` |
 | `GOOGLE_OAUTH_CLIENT_ID` | sign-in | Google OAuth web client |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | sign-in | |
-| `ALLOWED_EMAIL_DOMAIN` | sign-in | Defaults to `freighttiger.com` |
+| `ALLOWED_EMAIL_DOMAIN` | sign-in, CM embed | Defaults to `freighttiger.com` |
+| `CLERK_ISSUER` | CM embed | Clerk issuer of the CM dashboard, e.g. `https://clerk.prod-ft-cm-dashboard.freighttiger.com`. **Unset means the embed is off** and nothing below applies. Needs `SESSION_SECRET`. |
 | `ADMIN_EMAILS` | sync + SQL console | Comma-separated. These addresses can trigger a sync and use the catalog browser and SQL console. |
 | `KV_REST_API_URL` | the cache | Upstash Redis REST URL. Without it the snapshot is not durable — see below. |
 | `KV_REST_API_TOKEN` | the cache | Upstash Redis REST token |
@@ -83,6 +84,42 @@ than exposing the warehouse — so the open demo can never quietly become an ope
 production dashboard.
 
 ---
+
+## Embedding in the CM dashboard
+
+The CM dashboard (`ft-cm-dashboard`) shows this app at `/analytics` in an iframe, and signs
+the user in with their Clerk session. Everything below is inert until `CLERK_ISSUER` is set.
+
+| Way in | Result |
+|---|---|
+| Direct Vercel URL | The Basic Auth prompt, exactly as before |
+| CM iframe with a valid Clerk token | No prompt; the dashboard loads as a **viewer** |
+
+The CM page loads `https://<analytics>/?embed=1&clerkToken=<jwt>` and then posts a fresh token
+into the frame every minute or so:
+
+```js
+iframe.contentWindow.postMessage({ type: 'CM_CLERK_TOKEN', token }, 'https://<analytics>');
+```
+
+- **The token** is checked against the issuer's JWKS (`<issuer>/.well-known/jwks.json`): RS256 signature,
+  `iss`, `exp`, and an `email` claim ending in `@ALLOWED_EMAIL_DOMAIN`. Clerk's default session token has
+  no email, so add `{"email": "{{user.primary_email_address}}"}` to the session token or a JWT
+  template, or every embed request is refused.
+- **The page** removes `clerkToken` from its own URL at once, sends it as `Authorization: Bearer` on
+  every API call, and also trades it for an `ma_session` cookie (`POST /api/auth/clerk-embed`,
+  `SameSite=None`, one hour). A browser that blocks third-party cookies still works on the Bearer header.
+- **Basic Auth** is skipped by `middleware.js` for a valid token (page load, its scripts and styles via
+  the same-origin Referer, API calls via the header) or a Clerk-issued cookie. A Google session cookie
+  does not skip it. Every API still checks credentials itself.
+- **Read-only.** An embed session is a viewer even if its email is in `ADMIN_EMAILS`: Sync and the
+  SQL console stay on the direct URL.
+- **Framing.** `vercel.json` sends `Content-Security-Policy: frame-ancestors` for `'self'`,
+  `https://*.freighttiger.com` and local `localhost:3000` in place of `X-Frame-Options: SAMEORIGIN`.
+
+Needs, on the Vercel project: `CLERK_ISSUER`, `SESSION_SECRET`, `BASIC_AUTH_USER` / `BASIC_AUTH_PASSWORD`
+(for the direct URL) and `ALLOWED_EMAIL_DOMAIN`. With Vercel's own Deployment Protection on, its password
+page runs before this app and cannot recognise a Clerk token, so it has to be off for the embed.
 
 ## How data reaches the dashboard
 

@@ -70,11 +70,15 @@ function readBody(req) {
 }
 
 const { requireBasicAuth, isConfigured: basicAuthConfigured } = require('./api/_basicAuth.js');
+const { embedCredentialsValid } = require('./api/_auth.js');
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
 
-  if (!requireBasicAuth(req, res, url.pathname)) return;
+  // The CM dashboard embed skips the Basic Auth prompt with a Clerk token or a
+  // Clerk-issued session -- the same rule middleware.js applies on Vercel. Inert
+  // unless CLERK_ISSUER is set.
+  if (!(await embedCredentialsValid(req, url)) && !requireBasicAuth(req, res, url.pathname)) return;
 
   if (url.pathname.startsWith('/api/')) {
     // Re-collect on every request so edits are picked up without a restart.

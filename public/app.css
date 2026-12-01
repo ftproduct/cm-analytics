@@ -896,6 +896,12 @@ textarea.sql-input {
   .panel { break-inside: avoid; border-color: #999; }
 }
 
+/* ---------------------------------------------------- Embedded (CM dashboard) */
+
+/* ?embed=1: the host page already titles the app and owns sign-in, so drop the
+   brand block and keep the header to the controls. */
+html.embed .brand { display: none; }
+
 /* ------------------------------------------------------------ Assistant */
 
 /* The floating chat. Tokens only, so it follows light/dark with everything
