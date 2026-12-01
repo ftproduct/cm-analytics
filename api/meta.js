@@ -13,7 +13,7 @@ const source = require('./_source.js');
 
 module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  if (!requireAccess(req, res)) return;
+  if (!(await requireAccess(req, res))) return;
 
   const src = await source.resolve();
   const snapshotMeta = src.snapshot || await store.readMeta();

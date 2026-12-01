@@ -13,6 +13,12 @@
 (function () {
   'use strict';
 
+  // Inside the CM dashboard's iframe (?embed=1) app.js holds a Clerk token and
+  // exposes it as maAuthInit; calls go through it so they carry the Bearer header.
+  // Outside the embed that is a pass-through.
+  const EMBED = new URLSearchParams(location.search).get('embed') === '1';
+  const authInit = opts => (typeof window.maAuthInit === 'function' ? window.maAuthInit(opts) : opts);
+
   const FILTER_KEYS = [
     'lane', 'superClusterLane', 'origin', 'destination', 'region', 'psa', 'lsp', 'shipper',
     'vehicleType', 'materialType', 'reason', 'laneType', 'demandSource', 'callSource',
@@ -96,6 +102,7 @@
 
   function viewLink(spec) {
     const p = new URLSearchParams();
+    if (EMBED) p.set('embed', '1');
     p.set('tab', tabForSpec(spec));
     p.set('grain', spec.grain || 'week');
     const f = spec.filters || {};
@@ -156,7 +163,16 @@
         h('pre', { class: 'chat-spec', text: JSON.stringify(payload.specs, null, 2) })
       );
       wrap.appendChild(details);
-      wrap.appendChild(h('a', { class: 'chat-link', href: viewLink(spec), text: 'Open as a view →' }));
+      const href = viewLink(spec);
+      wrap.appendChild(h('a', {
+        class: 'chat-link', href, text: 'Open as a view →',
+        // A full page load would drop the embed token, so switch views in place.
+        onclick: EMBED ? (e => {
+          e.preventDefault();
+          history.pushState(null, '', href);
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }) : null
+      }));
     }
     return wrap;
   }
@@ -246,7 +262,7 @@
       State.busy = true;
       send.disabled = true;
       try {
-        const res = await fetch('/api/ask', {
+        const res = await fetch('/api/ask', authInit({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -254,7 +270,7 @@
             filters: State.scoped ? urlFilters() : {},
             history: State.history.slice(-4)
           })
-        });
+        }));
         const payload = await res.json().catch(() => ({}));
         pending.remove();
 
@@ -296,7 +312,7 @@
   // without one looks exactly as it did before.
   async function init() {
     try {
-      const res = await fetch('/api/ask');
+      const res = await fetch('/api/ask', authInit());
       if (!res.ok) return;
       const { enabled } = await res.json();
       if (enabled) build();

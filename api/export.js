@@ -26,7 +26,7 @@ function filtersFromQuery(query) {
 module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'GET') { res.status(405).json({ error: 'GET only' }); return; }
-  if (!requireAccess(req, res)) return;
+  if (!(await requireAccess(req, res))) return;
 
   const query = req.query || {};
   const entity = String(query.entity || '');

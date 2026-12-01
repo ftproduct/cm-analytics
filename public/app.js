@@ -9,6 +9,58 @@
   const F = Charts.fmt;
   const $ = sel => document.querySelector(sel);
 
+  // ------------------------------------------------- Embed (CM dashboard)
+
+  // The CM dashboard loads this page in an iframe as /?embed=1&clerkToken=<jwt>.
+  // The token signs API calls (Authorization: Bearer) and is dropped from the URL
+  // at once, so it never reaches "Copy view link" or the history. Without a token
+  // none of this runs and requests go out exactly as before.
+  const bootParams = new URLSearchParams(location.search);
+  const EMBED = bootParams.get('embed') === '1';
+  let clerkToken = bootParams.get('clerkToken') || null;
+  if (EMBED) document.documentElement.classList.add('embed');
+  if (bootParams.has('clerkToken')) {
+    bootParams.delete('clerkToken');
+    const rest = bootParams.toString();
+    history.replaceState(null, '', location.pathname + (rest ? '?' + rest : ''));
+  }
+
+  function authInit(opts = {}) {
+    if (!clerkToken) return opts;
+    const headers = new Headers(opts.headers || {});
+    if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + clerkToken);
+    return { ...opts, headers };
+  }
+  // chat.js sends its own API calls through the same header.
+  window.maAuthInit = authInit;
+  const apiFetch = (path, opts) => fetch(path, authInit(opts));
+
+  // Trade the token for an ma_session cookie. Best effort: the Bearer header
+  // already authenticates every call, the cookie only saves the browsers that
+  // keep it from re-sending it.
+  async function exchangeEmbedToken() {
+    if (!clerkToken) return false;
+    try {
+      const res = await fetch('/api/auth/clerk-embed?embed=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + clerkToken },
+        credentials: 'same-origin',
+        body: JSON.stringify({ token: clerkToken, embed: true })
+      });
+      return res.ok;
+    } catch { return false; }
+  }
+
+  // The CM page posts a fresh token every minute or so; Clerk's are short-lived.
+  window.addEventListener('message', e => {
+    if (!EMBED || e.source !== window.parent) return;
+    const data = e.data;
+    if (!data || data.type !== 'CM_CLERK_TOKEN' || typeof data.token !== 'string') return;
+    if (data.token.length > 8192) return;
+    clerkToken = data.token;
+    exchangeEmbedToken();
+  });
+
   // ------------------------------------------------------------------ State
 
   const FILTER_KEYS = ['lane', 'superClusterLane', 'origin', 'destination', 'region', 'psa', 'lsp', 'shipper', 'vehicleType', 'materialType', 'reason', 'laneType', 'demandSource', 'callSource', 'originSuperCluster', 'destinationSuperCluster'];
@@ -105,6 +157,7 @@
 
   function writeUrl(push = false) {
     const p = new URLSearchParams();
+    if (EMBED) p.set('embed', '1');
     p.set('tab', State.tab);
     p.set('grain', State.grain);
     if (State.tab === 'map') {
@@ -133,8 +186,10 @@
   // --------------------------------------------------------------- Fetching
 
   async function api(path, opts) {
-    const res = await fetch(path, opts);
+    const res = await apiFetch(path, opts);
     if (res.status === 401) {
+      // The sign-in page cannot load inside the CM iframe, so do not navigate to it.
+      if (EMBED) throw new Error('Your session has expired. Reload this page from the CM dashboard.');
       const body = await res.json().catch(() => ({}));
       if (body.login) { location.href = body.login + '?next=' + encodeURIComponent(location.pathname + location.search); return null; }
     }
@@ -1942,7 +1997,7 @@
       if (!confirm('Discard the cached snapshot? Panels will query Databricks directly until the next sync.')) return;
       out.innerHTML = '<div class="loading">Clearing…</div>';
       try {
-        const res = await fetch('/api/sync', { method: 'DELETE' });
+        const res = await apiFetch('/api/sync', { method: 'DELETE' });
         const json = await res.json();
         if (!res.ok) throw new Error(json.error || 'Could not clear the cache');
         State.sync = json;
@@ -1958,7 +2013,7 @@
       const out = $('#sqlOut');
       out.innerHTML = '<div class="loading">Running…</div>';
       try {
-        const res = await fetch('/api/sql', {
+        const res = await apiFetch('/api/sql', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ statement: $('#sqlInput').value, limit: 500 })
@@ -2075,7 +2130,7 @@
     $('#modeLabel').textContent = 'Pulling from Databricks…';
 
     try {
-      const res = await fetch('/api/sync', {
+      const res = await apiFetch('/api/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({})
@@ -2177,10 +2232,10 @@
     status.className = 'export-status';
     status.textContent = 'Preparing…';
     try {
-      const res = await fetch(exportUrl(entity, format));
+      const res = await apiFetch(exportUrl(entity, format));
       if (res.status === 401) {
         const body = await res.json().catch(() => ({}));
-        if (body.login) { location.href = body.login + '?next=' + encodeURIComponent(location.pathname + location.search); return; }
+        if (body.login && !EMBED) { location.href = body.login + '?next=' + encodeURIComponent(location.pathname + location.search); return; }
       }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -2226,10 +2281,11 @@
     try { applyTheme(localStorage.getItem('ma-theme')); } catch { /* private mode */ }
     readUrl();
     wireShell();
+    if (EMBED && clerkToken) await exchangeEmbedToken();
 
     try {
       const [me, meta] = await Promise.all([
-        fetch('/api/auth/me').then(r => r.json()).catch(() => null),
+        apiFetch('/api/auth/me').then(r => r.json()).catch(() => null),
         api('/api/meta').catch(e => ({ mode: 'demo', schemaError: e.message }))
       ]);
       State.user = me;
@@ -2238,7 +2294,10 @@
       applyMode(meta?.mode || 'demo', State.sync);
 
       const slot = $('#userSlot');
-      if (me?.authenticated) {
+      // Inside the CM dashboard, signing in and out belongs to CM.
+      if (EMBED) {
+        slot.innerHTML = '';
+      } else if (me?.authenticated) {
         slot.innerHTML = `<a class="icon-btn" href="/api/auth/logout" title="${escapeHtml(me.email)}">Sign out</a>`;
       } else if (me?.authConfigured) {
         slot.innerHTML = `<a class="icon-btn" href="/api/auth/login">Sign in</a>`;

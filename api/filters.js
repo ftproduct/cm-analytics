@@ -9,7 +9,7 @@ const source = require('./_source.js');
 
 module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  if (!requireAccess(req, res)) return;
+  if (!(await requireAccess(req, res))) return;
 
   const date = v => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null);
   const window = { from: date(req.query?.from), to: date(req.query?.to) };
