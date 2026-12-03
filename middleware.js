@@ -84,15 +84,25 @@ function allowedDomain() {
     .trim().toLowerCase().replace(/^@/, '');
 }
 
-let jwks = { issuer: null, keys: new Map(), fetchedAt: 0, lastAttempt: 0 };
+// `problem` records why the signing keys could not be loaded, so a refusal can say
+// so. A successful fetch clears it.
+let jwks = { issuer: null, keys: new Map(), fetchedAt: 0, lastAttempt: 0, problem: null };
+
+function timeoutSignal(ms) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
 
 async function refreshJwks(iss) {
   jwks.lastAttempt = Date.now();
   try {
-    const res = await fetch(`${iss}/.well-known/jwks.json`, { signal: AbortSignal.timeout(JWKS_TIMEOUT_MS) });
-    if (!res.ok) return;
+    const res = await fetch(`${iss}/.well-known/jwks.json`, { signal: timeoutSignal(JWKS_TIMEOUT_MS) });
+    if (!res.ok) { jwks.problem = `jwks-http-${res.status}`; return; }
     const body = await res.json();
     const keys = new Map();
+    let rejected = 0;
     for (const jwk of Array.isArray(body?.keys) ? body.keys : []) {
       if (jwk?.kty !== 'RSA' || typeof jwk.kid !== 'string') continue;
       if (jwk.use && jwk.use !== 'sig') continue;
@@ -104,48 +114,59 @@ async function refreshJwks(iss) {
           false,
           ['verify']
         ));
-      } catch { /* skip a malformed key, keep the rest */ }
+      } catch { rejected++; }
     }
-    if (keys.size) { jwks.keys = keys; jwks.fetchedAt = Date.now(); }
-  } catch { /* unreachable issuer: no key, so the token is rejected */ }
+    if (keys.size) { jwks.keys = keys; jwks.fetchedAt = Date.now(); jwks.problem = null; }
+    else jwks.problem = rejected ? 'jwks-key-import-failed' : 'jwks-no-usable-keys';
+  } catch { jwks.problem = 'jwks-fetch-failed'; }
 }
 
 async function jwksKey(kid, iss) {
-  if (jwks.issuer !== iss) jwks = { issuer: iss, keys: new Map(), fetchedAt: 0, lastAttempt: 0 };
+  if (jwks.issuer !== iss) jwks = { issuer: iss, keys: new Map(), fetchedAt: 0, lastAttempt: 0, problem: null };
   const fresh = Date.now() - jwks.fetchedAt < JWKS_TTL_MS;
   if (fresh && jwks.keys.has(kid)) return jwks.keys.get(kid);
   if (Date.now() - jwks.lastAttempt >= JWKS_RETRY_MS) await refreshJwks(iss);
   return jwks.keys.get(kid) || null;
 }
 
-// Same checks as verifyClerkToken in api/_clerk.js.
-async function clerkTokenValid(token) {
+const refuse = reason => ({ ok: false, reason });
+
+// Same checks as diagnoseClerkToken in api/_clerk.js, with the same reason codes.
+// A reason is a short fixed code: never the token, the email or the issuer.
+async function clerkTokenCheck(token) {
   const iss = clerkIssuer();
-  if (!iss) return false;
-  if (typeof token !== 'string' || token.length < 20 || token.length > MAX_TOKEN_CHARS) return false;
+  if (!iss) return refuse('issuer-not-configured');
+  if (typeof token !== 'string' || token.length < 20 || token.length > MAX_TOKEN_CHARS) return refuse('malformed-token');
   const parts = token.split('.');
-  if (parts.length !== 3 || parts.some(p => !p)) return false;
+  if (parts.length !== 3 || parts.some(p => !p)) return refuse('malformed-token');
+
+  let header, claims;
   try {
-    const header = b64urlJson(parts[0]);
-    const claims = b64urlJson(parts[1]);
-    if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
-    if (!claims || typeof claims !== 'object') return false;
+    header = b64urlJson(parts[0]);
+    claims = b64urlJson(parts[1]);
+  } catch { return refuse('malformed-token'); }
+  if (!header || typeof header !== 'object' || !claims || typeof claims !== 'object') return refuse('malformed-token');
+  if (header.alg !== 'RS256') return refuse('unsupported-algorithm');
+  if (typeof header.kid !== 'string') return refuse('missing-key-id');
 
-    const key = await jwksKey(header.kid, iss);
-    if (!key) return false;
-    const ok = await crypto.subtle.verify(
+  const key = await jwksKey(header.kid, iss);
+  if (!key) return refuse(jwks.problem || 'unknown-key-id');
+  let signed = false;
+  try {
+    signed = await crypto.subtle.verify(
       'RSASSA-PKCS1-v1_5', key, b64urlBytes(parts[2]), encoder.encode(`${parts[0]}.${parts[1]}`));
-    if (!ok) return false;
+  } catch { return refuse('bad-signature'); }
+  if (!signed) return refuse('bad-signature');
 
-    if (String(claims.iss || '').replace(/\/+$/, '') !== iss) return false;
-    const now = Math.floor(Date.now() / 1000);
-    if (typeof claims.exp !== 'number' || now > claims.exp + LEEWAY_SECONDS) return false;
-    if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || now + LEEWAY_SECONDS < claims.nbf)) return false;
-    const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
-    return /^[^@\s]+@[^@\s]+$/.test(email) && email.endsWith('@' + allowedDomain());
-  } catch {
-    return false;
-  }
+  if (String(claims.iss || '').replace(/\/+$/, '') !== iss) return refuse('wrong-issuer');
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof claims.exp !== 'number') return refuse('missing-expiry');
+  if (now > claims.exp + LEEWAY_SECONDS) return refuse('expired');
+  if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || now + LEEWAY_SECONDS < claims.nbf)) return refuse('not-yet-valid');
+  const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+  if (!/^[^@\s]+@[^@\s]+$/.test(email)) return refuse('no-email-claim');
+  if (!email.endsWith('@' + allowedDomain())) return refuse('email-domain-not-allowed');
+  return { ok: true };
 }
 
 // An ma_session cookie that this app signed AND that was issued from a Clerk
@@ -174,15 +195,16 @@ async function embedSessionValid(request) {
   }
 }
 
-// Off entirely unless CLERK_ISSUER is set.
-async function embedAllowed(request, url) {
-  if (!clerkIssuer()) return false;
-
-  if (await embedSessionValid(request)) return true;
-
+// Whether this request may skip the Basic prompt, and when it may not, why --
+// but only for requests that look like an embed attempt (embed=1, a clerkToken in
+// the URL or Referer, or a JWT-shaped Bearer). Anything else, a plain visit to the
+// site included, gets the same bare 401 as before. Off entirely unless
+// CLERK_ISSUER is set.
+async function embedDecision(request, url) {
+  const issuerRaw = String(process.env.CLERK_ISSUER || '').trim();
   const auth = request.headers.get('authorization') || '';
-  const bearer = /^Bearer\s+(\S+)$/i.exec(auth.trim());
-  if (bearer && await clerkTokenValid(bearer[1])) return true;
+  const bearerMatch = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  const bearer = bearerMatch ? bearerMatch[1] : null;
 
   // A token in the URL counts for plain page and asset fetches, and for the one
   // POST that trades a token for a session (a backup for when Authorization does
@@ -190,32 +212,50 @@ async function embedAllowed(request, url) {
   // loads counts for page and asset fetches only.
   const pageFetch = request.method === 'GET' || request.method === 'HEAD';
   const sessionExchange = request.method === 'POST' && url.pathname === '/api/auth/clerk-embed';
-  if (pageFetch || sessionExchange) {
-    const fromQuery = url.searchParams.get('clerkToken');
-    if (fromQuery && await clerkTokenValid(fromQuery)) return true;
-  }
+  const queryEligible = pageFetch || sessionExchange;
+  const queryToken = queryEligible ? url.searchParams.get('clerkToken') : null;
+  let refererToken = null;
   if (pageFetch) {
     const referer = request.headers.get('referer');
     if (referer) {
       try {
         const ref = new URL(referer);
-        const fromReferer = ref.host === url.host ? ref.searchParams.get('clerkToken') : null;
-        if (fromReferer && await clerkTokenValid(fromReferer)) return true;
+        if (ref.host === url.host) refererToken = ref.searchParams.get('clerkToken');
       } catch { /* malformed Referer: ignore */ }
     }
   }
-  return false;
+
+  const attempted = url.searchParams.get('embed') === '1' || url.searchParams.has('clerkToken')
+    || Boolean(refererToken) || Boolean(bearer && bearer.split('.').length === 3);
+
+  if (!clerkIssuer()) {
+    return { allowed: false, reason: attempted ? (issuerRaw ? 'issuer-invalid' : 'issuer-not-configured') : null };
+  }
+  if (await embedSessionValid(request)) return { allowed: true };
+
+  let reason = null;
+  for (const token of [bearer, queryToken, refererToken]) {
+    if (!token) continue;
+    const result = await clerkTokenCheck(token);
+    if (result.ok) return { allowed: true };
+    reason = reason || result.reason;
+  }
+  if (!reason && url.searchParams.has('clerkToken') && !queryEligible) reason = 'token-not-accepted-here';
+  return { allowed: false, reason: attempted ? (reason || 'no-token') : null };
 }
 
-function unauthorized() {
-  return new Response('Authentication required', {
-    status: 401,
-    headers: {
-      'WWW-Authenticate': `Basic realm="${REALM}"`,
-      'Cache-Control': 'no-store',
-      'Content-Type': 'text/plain; charset=utf-8'
-    }
-  });
+function unauthorized(reason, request, pathname) {
+  const headers = {
+    'WWW-Authenticate': `Basic realm="${REALM}"`,
+    'Cache-Control': 'no-store',
+    'Content-Type': 'text/plain; charset=utf-8'
+  };
+  if (reason) {
+    headers['X-Embed-Auth-Reason'] = reason;
+    // Shows in the Vercel runtime logs: which request, which check. Never the token.
+    console.warn(`[embed-auth] refused: ${reason} (${request.method} ${pathname})`);
+  }
+  return new Response('Authentication required', { status: 401, headers });
 }
 
 export default async function middleware(request) {
@@ -232,12 +272,13 @@ export default async function middleware(request) {
     if (secret && auth === `Bearer ${secret}`) return;
   }
 
-  if (await embedAllowed(request, url)) return;
+  const decision = await embedDecision(request, url);
+  if (decision.allowed) return;
 
   const creds = parseBasic(auth);
   const userOk = creds && timingSafeEqualString(creds.user, process.env.BASIC_AUTH_USER);
   const passOk = creds && timingSafeEqualString(creds.pass, process.env.BASIC_AUTH_PASSWORD);
   if (userOk && passOk) return;
 
-  return unauthorized();
+  return unauthorized(decision.reason, request, pathname);
 }

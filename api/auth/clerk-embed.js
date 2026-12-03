@@ -33,9 +33,11 @@ module.exports = async (req, res) => {
     clerk.bearerToken(req) ||
     (typeof req.query?.clerkToken === 'string' ? req.query.clerkToken.trim() : '') ||
     null;
-  const identity = await clerk.verifyClerkToken(token);
+  const { identity, reason } = await clerk.diagnoseClerkToken(token);
   if (!identity) {
-    res.status(401).json({ error: 'Invalid or expired token.' });
+    // The reason is a short fixed code: it names the failed check, never a value.
+    res.setHeader('X-Embed-Auth-Reason', reason);
+    res.status(401).json({ error: 'Invalid or expired token.', reason });
     return;
   }
 

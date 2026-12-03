@@ -1397,6 +1397,113 @@ async function embedChecks() {
       } finally { global.fetch = saved; }
     });
 
+    // ---- the refusal reason ------------------------------------------------------
+    const reasonOf = res => res.headers.get('x-embed-auth-reason');
+    const withJwks = async (serve, run) => {            // a JWKS endpoint that misbehaves in a chosen way
+      const saved = global.fetch;
+      global.fetch = serve;
+      try { return await run(); } finally { global.fetch = saved; }
+    };
+
+    await checkAsync('every refusal on the embed route names its reason, in the middleware', async () => {
+      only(EMBED_ON);
+      const expectReason = async (label, req, reason) => {
+        const res = await loadMiddleware().middleware(req);
+        assert.strictEqual(res.status, 401, label);
+        assert.match(res.headers.get('www-authenticate'), /^Basic realm=/, label + ': still the Basic challenge');
+        assert.strictEqual(reasonOf(res), reason, label);
+        assert.match(reasonOf(res), /^[a-z0-9-]+$/, label + ': a code, not a value');
+      };
+      const page = t => mw(`${SITE}/?embed=1&clerkToken=${t}`);
+      await expectReason('no token', mw(`${SITE}/?embed=1`), 'no-token');
+      await expectReason('junk', page('not.a.jwt'), 'malformed-token');
+      await expectReason('hs256', page(mint(claims(), { alg: 'HS256' })), 'unsupported-algorithm');
+      await expectReason('no kid', page((() => { const h = b64({ alg: 'RS256' }), p = b64(claims());
+        return `${h}.${p}.${nodeCrypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), pair.privateKey).toString('base64url')}`; })()), 'missing-key-id');
+      await expectReason('unknown kid', page(mint(claims(), { kid: 'someone_else' })), 'unknown-key-id');
+      await expectReason('wrong key', page(mint(claims(), { key: stranger.privateKey })), 'bad-signature');
+      await expectReason('wrong issuer', page(mint(claims({ iss: 'https://clerk.evil.test' }))), 'wrong-issuer');
+      await expectReason('no exp', page(mint(claims({ exp: undefined }))), 'missing-expiry');
+      await expectReason('expired', page(mint(claims({ exp: now() - 60 }))), 'expired');
+      await expectReason('nbf in the future', page(mint(claims({ nbf: now() + 600 }))), 'not-yet-valid');
+      await expectReason('no email', page(mint(claims({ email: undefined }))), 'no-email-claim');
+      await expectReason('wrong domain', page(mint(claims({ email: 'x@example.com' }))), 'email-domain-not-allowed');
+      await expectReason('a Bearer token is named too', mw(`${SITE}/api/metrics`, { method: 'POST', headers: { authorization: `Bearer ${mint(claims({ exp: now() - 60 }))}` } }), 'expired');
+      await expectReason('a Referer token is named too', mw(`${SITE}/app.js`, { headers: { referer: `${SITE}/?clerkToken=${mint(claims({ exp: now() - 60 }))}` } }), 'expired');
+      await expectReason('token sent where only a page load may carry it', mw(`${SITE}/api/metrics?clerkToken=${GOOD()}`, { method: 'POST' }), 'token-not-accepted-here');
+    });
+
+    await checkAsync('the reason also says when the signing keys could not be loaded', async () => {
+      only(EMBED_ON);
+      const attempt = async serve => withJwks(serve, async () =>
+        reasonOf(await loadMiddleware().middleware(mw(`${SITE}/?embed=1&clerkToken=${GOOD()}`))));
+      assert.strictEqual(await attempt(async () => { throw new Error('down'); }), 'jwks-fetch-failed');
+      assert.strictEqual(await attempt(async () => ({ ok: false, status: 503 })), 'jwks-http-503');
+      assert.strictEqual(await attempt(async () => ({ ok: true, json: async () => ({ keys: [] }) })), 'jwks-no-usable-keys');
+      assert.strictEqual(await attempt(async () => ({ ok: true, json: async () => ({ keys: [{ kty: 'EC', kid: KID }] }) })), 'jwks-no-usable-keys');
+      assert.strictEqual(await attempt(async () => ({ ok: true, json: async () => ({ keys: [{ kty: 'RSA', kid: KID, e: 'AQAB' }] }) })),
+        'jwks-key-import-failed', 'the silent failure of a key the runtime rejects is now named');
+      assert.strictEqual(await attempt(async () => ({ ok: true, json: async () => { throw new Error('not json'); } })), 'jwks-fetch-failed');
+    });
+
+    await checkAsync('the reason says when the embed is not configured, and only for embed requests', async () => {
+      const mwFor = env => { only(env); return loadMiddleware().middleware; };
+      let middleware = mwFor(BASIC);                                    // CLERK_ISSUER unset
+      assert.strictEqual(reasonOf(await middleware(mw(`${SITE}/?embed=1&clerkToken=${GOOD()}`))), 'issuer-not-configured');
+      assert.strictEqual(reasonOf(await middleware(mw(`${SITE}/?embed=1`))), 'issuer-not-configured');
+      assert.strictEqual(reasonOf(await middleware(mw(`${SITE}/api/metrics`, { method: 'POST', headers: { authorization: `Bearer ${GOOD()}` } }))), 'issuer-not-configured');
+      middleware = mwFor({ ...BASIC, CLERK_ISSUER: 'http://clerk.example.test' });
+      assert.strictEqual(reasonOf(await middleware(mw(`${SITE}/?embed=1&clerkToken=${GOOD()}`))), 'issuer-invalid');
+      // a request that is not an embed attempt is exactly the old bare 401, whatever the config
+      for (const env of [BASIC, EMBED_ON]) {
+        middleware = mwFor(env);
+        for (const req of [mw(`${SITE}/`), mw(`${SITE}/api/meta`), mw(`${SITE}/app.js`),
+          mw(`${SITE}/api/sync`, { method: 'POST', headers: { authorization: 'Bearer wrong-cron-secret' } })]) {
+          const res = await middleware(req);
+          assert.strictEqual(res.status, 401);
+          assert.strictEqual(reasonOf(res), null, `${req.url} must not carry a reason`);
+        }
+      }
+    });
+
+    await checkAsync('a request that is let through carries no reason, and a good Basic login still wins', async () => {
+      only(EMBED_ON);
+      const { middleware } = loadMiddleware();
+      assert.strictEqual(await middleware(mw(`${SITE}/?embed=1&clerkToken=${GOOD()}`)), undefined);
+      const basic = 'Basic ' + Buffer.from('ft:pw').toString('base64');
+      assert.strictEqual(await middleware(mw(`${SITE}/?embed=1&clerkToken=junk`, { headers: { authorization: basic } })), undefined,
+        'valid Basic credentials are honoured even when a token on the same request is bad');
+    });
+
+    await checkAsync('the exchange endpoint answers with the same reasons', async () => {
+      const handler = require('../api/auth/clerk-embed.js');
+      only(EMBED_ON);
+      const attempt = async req => { const res = fakeRes(); await handler(req, res); return res; };
+      let res = await attempt({ method: 'POST', body: {} });
+      assert.deepStrictEqual([res.code, res.body.reason, res.headers['X-Embed-Auth-Reason']], [401, 'no-token', 'no-token']);
+      res = await attempt({ method: 'POST', body: { token: mint(claims({ exp: now() - 60 })) } });
+      assert.deepStrictEqual([res.code, res.body.reason], [401, 'expired']);
+      res = await attempt({ method: 'POST', body: { token: mint(claims({ email: 'x@example.com' })) } });
+      assert.strictEqual(res.body.reason, 'email-domain-not-allowed');
+      res = await attempt({ method: 'POST', body: { token: mint(claims(), { key: stranger.privateKey }) } });
+      assert.strictEqual(res.body.reason, 'bad-signature');
+      res = await attempt({ method: 'POST', body: { token: GOOD() } });
+      assert.strictEqual(res.code, 200);
+      assert.ok(!('reason' in res.body) && !('X-Embed-Auth-Reason' in res.headers), 'a good token carries no reason');
+      // the verifier used by the API names its keys problems as well
+      clerk.resetCache();
+      const noKeys = await withJwks(async () => ({ ok: false, status: 500 }), () => clerk.diagnoseClerkToken(GOOD()));
+      assert.strictEqual(noKeys.reason, 'jwks-http-500');
+      clerk.resetCache();
+      const badKey = await withJwks(async () => ({ ok: true, json: async () => ({ keys: [{ kty: 'RSA', kid: KID, e: 'AQAB' }] }) }), () => clerk.diagnoseClerkToken(GOOD()));
+      assert.strictEqual(badKey.reason, 'jwks-key-import-failed');
+      only({ BASIC_AUTH_USER: 'ft', BASIC_AUTH_PASSWORD: 'pw', SESSION_SECRET: SECRET });
+      assert.strictEqual((await clerk.diagnoseClerkToken(GOOD())).reason, 'issuer-not-configured');
+      only({ CLERK_ISSUER: 'http://clerk.example.test' });
+      assert.strictEqual((await clerk.diagnoseClerkToken(GOOD())).reason, 'issuer-invalid');
+      only(EMBED_ON);
+    });
+
     await checkAsync('middleware: only a Clerk-issued session cookie skips the prompt', async () => {
       only(EMBED_ON);
       const { middleware } = loadMiddleware();
@@ -1465,7 +1572,7 @@ async function embedChecks() {
     assert.ok(/new URLSearchParams\(\{ embed: '1', clerkToken \}\)/.test(app) && /clerk-embed\?' \+ q\.toString\(\)/.test(app),
       'the exchange call must also carry the token in its query string');
     assert.ok(/CM_CLERK_TOKEN/.test(app));
-    assert.ok(/EMBED\) throw new Error/.test(app), 'a 401 must not navigate the iframe to the sign-in page');
+    assert.ok(/if \(EMBED\) \{[^}]*throw new Error\('Your session has expired/.test(app), 'a 401 must not navigate the iframe to the sign-in page');
     assert.ok(!/\bfetch\('\/api\/(metrics|meta|filters|sync|sql|export|auth\/me)/.test(app), 'every API call must go through apiFetch');
     assert.ok(/authInit\(/.test(chat) && !/fetch\('\/api\/ask'\)/.test(chat), 'chat calls must carry the token');
   });

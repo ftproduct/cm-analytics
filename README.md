@@ -118,6 +118,24 @@ iframe.contentWindow.postMessage({ type: 'CM_CLERK_TOKEN', token }, 'https://<an
 - **Framing.** `vercel.json` sends `Content-Security-Policy: frame-ancestors` for `'self'`,
   `https://*.freighttiger.com` and local `localhost:3000` in place of `X-Frame-Options: SAMEORIGIN`.
 
+**When the embed gets a 401.** An embed request that is refused (`?embed=1`, a `clerkToken`, or a JWT in
+`Authorization`) carries `X-Embed-Auth-Reason: <code>` on the response and logs `[embed-auth] refused: <code>`
+in the Vercel runtime logs; `POST /api/auth/clerk-embed` also returns it as `reason` in its JSON. The code names
+the failed check, never a value. A plain visit gets the same bare 401 as always.
+
+| Code | Meaning |
+|---|---|
+| `issuer-not-configured` / `issuer-invalid` | `CLERK_ISSUER` is not set on this deployment, or is not an `https://` URL (redeploy after setting it, and set it on the project CM points to) |
+| `no-token` | `embed=1` arrived with no token |
+| `malformed-token`, `unsupported-algorithm`, `missing-key-id` | Not an RS256 Clerk JWT |
+| `jwks-fetch-failed`, `jwks-http-<status>` | The issuer's `/.well-known/jwks.json` could not be fetched |
+| `jwks-no-usable-keys`, `jwks-key-import-failed` | It was fetched but no key could be loaded |
+| `unknown-key-id`, `bad-signature` | Signed by a key that is not the issuer's (another Clerk instance?) |
+| `wrong-issuer` | The token's `iss` is not `CLERK_ISSUER` |
+| `expired`, `not-yet-valid`, `missing-expiry` | Clerk tokens last about 60 seconds: send a fresh one |
+| `no-email-claim`, `email-domain-not-allowed` | The session token needs an `email` claim ending in `@ALLOWED_EMAIL_DOMAIN` |
+| `token-not-accepted-here` | A URL token only counts for page loads and the session exchange |
+
 Needs, on the Vercel project: `CLERK_ISSUER`, `SESSION_SECRET`, `BASIC_AUTH_USER` / `BASIC_AUTH_PASSWORD`
 (for the direct URL) and `ALLOWED_EMAIL_DOMAIN`. With Vercel's own Deployment Protection on, its password
 page runs before this app and cannot recognise a Clerk token, so it has to be off for the embed.
