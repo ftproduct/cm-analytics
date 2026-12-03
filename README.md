@@ -41,6 +41,11 @@ the engineering hub at the repository root.
    files plus Node serverless functions.
 4. Add the environment variables below and deploy.
 
+After that, merging to `main` builds production by itself; branch pushes build previews. Environment
+variable changes only reach a new build, so redeploy after changing one. If a merge into `main` shows no
+production build in the Deployments list after a minute, check Settings, then Git, for **Production Branch**
+(`main`) and **Ignored Build Step**; a Deploy Hook on `main` starts a build without a new commit.
+
 ### Environment variables
 
 | Variable | Needed for | Notes |
