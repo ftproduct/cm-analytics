@@ -99,7 +99,7 @@ async function refreshJwks(iss) {
       try {
         keys.set(jwk.kid, await crypto.subtle.importKey(
           'jwk',
-          { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+          { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256' },
           { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
           false,
           ['verify']
