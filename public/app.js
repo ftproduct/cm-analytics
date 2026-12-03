@@ -41,12 +41,19 @@
   async function exchangeEmbedToken() {
     if (!clerkToken) return false;
     try {
-      const res = await fetch('/api/auth/clerk-embed?embed=1', {
+      // The token also rides in the query string, a backup for when the
+      // Authorization header does not arrive.
+      const q = new URLSearchParams({ embed: '1', clerkToken });
+      const res = await fetch('/api/auth/clerk-embed?' + q.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + clerkToken },
         credentials: 'same-origin',
         body: JSON.stringify({ token: clerkToken, embed: true })
       });
+      if (!res.ok) {
+        const why = res.headers.get('X-Embed-Auth-Reason') || (await res.json().catch(() => ({}))).reason || '';
+        console.warn('[embed] session exchange refused:', res.status, why);
+      }
       return res.ok;
     } catch { return false; }
   }
@@ -189,7 +196,10 @@
     const res = await apiFetch(path, opts);
     if (res.status === 401) {
       // The sign-in page cannot load inside the CM iframe, so do not navigate to it.
-      if (EMBED) throw new Error('Your session has expired. Reload this page from the CM dashboard.');
+      if (EMBED) {
+        const why = res.headers.get('X-Embed-Auth-Reason');
+        throw new Error('Your session has expired. Reload this page from the CM dashboard.' + (why ? ` (${why})` : ''));
+      }
       const body = await res.json().catch(() => ({}));
       if (body.login) { location.href = body.login + '?next=' + encodeURIComponent(location.pathname + location.search); return null; }
     }
