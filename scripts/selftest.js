@@ -1297,6 +1297,29 @@ async function embedChecks() {
       await handler({ method: 'GET' }, res);
       assert.strictEqual(res.code, 405);
 
+      // The token may come from the body, the Bearer header or the query string,
+      // tried in that order.
+      for (const [label, req] of [
+        ['Bearer header only', { method: 'POST', headers: { authorization: `Bearer ${GOOD()}` }, body: {} }],
+        ['query string only', { method: 'POST', query: { embed: '1', clerkToken: GOOD() }, body: {} }],
+        ['query string, no body at all', { method: 'POST', query: { clerkToken: GOOD() } }],
+        ['body only', { method: 'POST', body: { token: GOOD() } }]
+      ]) {
+        res = fakeRes();
+        await handler(req, res);
+        assert.strictEqual(res.code, 200, label);
+        assert.strictEqual(res.body.email, 'asha@freighttiger.com', label);
+      }
+      res = fakeRes();
+      await handler({ method: 'POST', query: { clerkToken: mint(claims({ exp: now() - 60 })) }, body: {} }, res);
+      assert.strictEqual(res.code, 401, 'a bad token in the query is refused');
+      res = fakeRes();
+      await handler({ method: 'POST', body: { token: 'junk' }, headers: { authorization: `Bearer ${GOOD()}` }, query: { clerkToken: GOOD() } }, res);
+      assert.strictEqual(res.code, 401, 'the body token is tried first, so a bad one is not rescued by the others');
+      res = fakeRes();
+      await handler({ method: 'POST', body: {} }, res);
+      assert.strictEqual(res.code, 401, 'no token anywhere');
+
       only(BASIC);
       res = fakeRes();
       await handler({ method: 'POST', body: { token: GOOD() } }, res);
@@ -1337,6 +1360,41 @@ async function embedChecks() {
       assert.strictEqual((await middleware(post({ authorization: `Bearer ${mint(claims({ exp: now() - 60 }))}` }))).status, 401);
       assert.strictEqual((await middleware(post({}, `?clerkToken=${GOOD()}`))).status, 401);
       assert.strictEqual((await middleware(post({ referer: `${SITE}/?clerkToken=${GOOD()}` }))).status, 401);
+    });
+
+    await checkAsync('middleware: the session exchange may carry the token in its query string, and nothing else may', async () => {
+      only(EMBED_ON);
+      const { middleware } = loadMiddleware();
+      const exchange = (query, headers = {}, method = 'POST', path = '/api/auth/clerk-embed') =>
+        mw(`${SITE}${path}${query}`, { method, headers });
+      assert.strictEqual(await middleware(exchange(`?embed=1&clerkToken=${GOOD()}`)), undefined, 'valid token in the query');
+      assert.strictEqual((await middleware(exchange(`?embed=1&clerkToken=${mint(claims({ exp: now() - 60 }))}`))).status, 401, 'expired');
+      assert.strictEqual((await middleware(exchange(`?embed=1&clerkToken=${mint(claims({ email: 'x@example.com' }))}`))).status, 401, 'wrong domain');
+      assert.strictEqual((await middleware(exchange(`?embed=1&clerkToken=${mint(claims(), { key: stranger.privateKey })}`))).status, 401, 'wrong key');
+      assert.strictEqual((await middleware(exchange('?embed=1'))).status, 401, 'no token at all');
+      assert.strictEqual((await middleware(exchange('?embed=1', { referer: `${SITE}/?clerkToken=${GOOD()}` }))).status, 401, 'Referer does not count for a POST');
+      // the allowance is that one path and that one method
+      assert.strictEqual((await middleware(exchange(`?clerkToken=${GOOD()}`, {}, 'POST', '/api/metrics'))).status, 401, 'other POST paths stay closed');
+      assert.strictEqual((await middleware(exchange(`?clerkToken=${GOOD()}`, {}, 'POST', '/api/auth/clerk-embed/x'))).status, 401, 'no path prefix match');
+      assert.strictEqual((await middleware(exchange(`?clerkToken=${GOOD()}`, {}, 'PUT'))).status, 401, 'PUT is not POST');
+      assert.strictEqual((await middleware(exchange(`?clerkToken=${GOOD()}`, {}, 'DELETE', '/api/sync'))).status, 401, 'DELETE /api/sync stays closed');
+    });
+
+    await checkAsync('middleware: the signing key loads from kty, n and e alone', async () => {
+      only(EMBED_ON);
+      const src = fs.readFileSync(path.join(__dirname, '..', 'middleware.js'), 'utf8');
+      const importCall = /importKey\(\s*'jwk',\s*(\{[^}]*\})/.exec(src);
+      assert.ok(importCall, 'the JWK import moved: update this check');
+      assert.strictEqual(importCall[1].replace(/\s+/g, ' '), "{ kty: 'RSA', n: jwk.n, e: jwk.e }",
+        'neither ext nor alg belongs in the key data: some Edge runtimes reject the key and the token is then refused');
+      // and a JWKS that also publishes alg and ext still verifies
+      const noisy = { ...jwk, ext: true, alg: 'RS256', key_ops: ['verify'] };
+      const saved = global.fetch;
+      global.fetch = async () => ({ ok: true, json: async () => ({ keys: [noisy] }) });
+      try {
+        const { middleware } = loadMiddleware();
+        assert.strictEqual(await middleware(mw(`${SITE}/?clerkToken=${GOOD()}`)), undefined);
+      } finally { global.fetch = saved; }
     });
 
     await checkAsync('middleware: only a Clerk-issued session cookie skips the prompt', async () => {
@@ -1404,6 +1462,8 @@ async function embedChecks() {
     assert.ok(/if \(EMBED\) p\.set\('embed', '1'\)/.test(app), 'writeUrl must keep embed=1 so a reload still frames');
     assert.ok(/Bearer ' \+ clerkToken/.test(app));
     assert.ok(/e\.source !== window\.parent/.test(app), 'only the parent frame may hand over a token');
+    assert.ok(/new URLSearchParams\(\{ embed: '1', clerkToken \}\)/.test(app) && /clerk-embed\?' \+ q\.toString\(\)/.test(app),
+      'the exchange call must also carry the token in its query string');
     assert.ok(/CM_CLERK_TOKEN/.test(app));
     assert.ok(/EMBED\) throw new Error/.test(app), 'a 401 must not navigate the iframe to the sign-in page');
     assert.ok(!/\bfetch\('\/api\/(metrics|meta|filters|sync|sql|export|auth\/me)/.test(app), 'every API call must go through apiFetch');

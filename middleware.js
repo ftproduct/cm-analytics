@@ -99,7 +99,7 @@ async function refreshJwks(iss) {
       try {
         keys.set(jwk.kid, await crypto.subtle.importKey(
           'jwk',
-          { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256' },
+          { kty: 'RSA', n: jwk.n, e: jwk.e },
           { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
           false,
           ['verify']
@@ -184,11 +184,17 @@ async function embedAllowed(request, url) {
   const bearer = /^Bearer\s+(\S+)$/i.exec(auth.trim());
   if (bearer && await clerkTokenValid(bearer[1])) return true;
 
-  // A token in the URL, or in the Referer of the scripts and styles the embedded
-  // page then loads, only counts for plain page and asset fetches.
-  if (request.method === 'GET' || request.method === 'HEAD') {
+  // A token in the URL counts for plain page and asset fetches, and for the one
+  // POST that trades a token for a session (a backup for when Authorization does
+  // not arrive). The Referer of the scripts and styles the embedded page then
+  // loads counts for page and asset fetches only.
+  const pageFetch = request.method === 'GET' || request.method === 'HEAD';
+  const sessionExchange = request.method === 'POST' && url.pathname === '/api/auth/clerk-embed';
+  if (pageFetch || sessionExchange) {
     const fromQuery = url.searchParams.get('clerkToken');
     if (fromQuery && await clerkTokenValid(fromQuery)) return true;
+  }
+  if (pageFetch) {
     const referer = request.headers.get('referer');
     if (referer) {
       try {

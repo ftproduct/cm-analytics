@@ -41,7 +41,10 @@
   async function exchangeEmbedToken() {
     if (!clerkToken) return false;
     try {
-      const res = await fetch('/api/auth/clerk-embed?embed=1', {
+      // The token also rides in the query string, a backup for when the
+      // Authorization header does not arrive.
+      const q = new URLSearchParams({ embed: '1', clerkToken });
+      const res = await fetch('/api/auth/clerk-embed?' + q.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + clerkToken },
         credentials: 'same-origin',

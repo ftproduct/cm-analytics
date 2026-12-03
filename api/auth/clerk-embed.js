@@ -27,7 +27,13 @@ module.exports = async (req, res) => {
 
   let body = req.body;
   if (typeof body === 'string') { try { body = JSON.parse(body); } catch { body = {}; } }
-  const identity = await clerk.verifyClerkToken(body?.token);
+  // The token may arrive in the body, as a Bearer header, or in the query string.
+  const token =
+    (typeof body?.token === 'string' && body.token.trim()) ||
+    clerk.bearerToken(req) ||
+    (typeof req.query?.clerkToken === 'string' ? req.query.clerkToken.trim() : '') ||
+    null;
+  const identity = await clerk.verifyClerkToken(token);
   if (!identity) {
     res.status(401).json({ error: 'Invalid or expired token.' });
     return;

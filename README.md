@@ -110,7 +110,8 @@ iframe.contentWindow.postMessage({ type: 'CM_CLERK_TOKEN', token }, 'https://<an
   every API call, and also trades it for an `ma_session` cookie (`POST /api/auth/clerk-embed`,
   `SameSite=None`, one hour). A browser that blocks third-party cookies still works on the Bearer header.
 - **Basic Auth** is skipped by `middleware.js` for a valid token (page load, its scripts and styles via
-  the same-origin Referer, API calls via the header) or a Clerk-issued cookie. A Google session cookie
+  the same-origin Referer, API calls via the header, and the `POST /api/auth/clerk-embed` exchange, which
+  may also carry it in the query string) or a Clerk-issued cookie. A Google session cookie
   does not skip it. Every API still checks credentials itself.
 - **Read-only.** An embed session is a viewer even if its email is in `ADMIN_EMAILS`: Sync and the
   SQL console stay on the direct URL.
