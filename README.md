@@ -78,6 +78,18 @@ production build in the Deployments list after a minute, check Settings, then Gi
 Set the OAuth redirect URI in Google Cloud Console to
 `https://<your-deployment>/api/auth/callback`.
 
+**Databricks sign-in.** The app authenticates with `DATABRICKS_TOKEN`, or, when that is unset, with
+`DATABRICKS_CLIENT_ID` + `DATABRICKS_CLIENT_SECRET` (OAuth, requesting the `all-apis` scope). A token, if
+present, always wins. `GET /api/health` needs no password and shows the current state under `databricks`:
+
+| `/api/health` says | Meaning |
+|---|---|
+| `reachable: true` | Connected |
+| `OAuth 401: Client authentication failed` | The client ID and secret are not a pair: `DATABRICKS_CLIENT_ID` must be the client ID of the same service principal or app connection the secret was created for |
+| `OAuth 403: Scopes 'all-apis' are not assigned to the client` | The credentials are accepted but that client may not use `all-apis`. Use a service principal (always allowed), or add the scope to the app connection |
+
+Changing any of these variables only reaches a new deployment, so redeploy afterwards.
+
 **Site-wide Basic Auth:** set `BASIC_AUTH_USER` and `BASIC_AUTH_PASSWORD` to
 require a browser username/password prompt before any page or API loads. This
 works locally (`npm run dev`) and on Vercel (via Edge Middleware). `/api/health`
