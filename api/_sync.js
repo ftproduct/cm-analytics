@@ -338,6 +338,69 @@ ORDER BY t.created_at DESC, t.id DESC
 LIMIT ${limit}`;
 }
 
+// AI calling attempts: one row per call (inventory_sourcing_outreach_attempts,
+// the Databricks copy of the Postgres outreach_attempts table behind Metabase
+// dashboard 1106). This is the top of the calling funnel. Dated by the call's
+// own created_at, as the dashboard is.
+//
+//   Called          = a call attempt (marketplace source only).
+//   Picked          = call_duration > 1 second.
+//   Meaningful      = call_duration >= 10s and the FO actually responded.
+//   inventoryId     = the inventory the call created, when it created one; the
+//                     engine joins it to the inventory rows by id.
+//
+// meta_data is a JSON string; get_json_object reads the same paths the
+// dashboard reads with #>>. Like TLMS this is a CDC table, so each id is
+// reduced to its latest version and deleted rows are dropped.
+// The newest marketplace call in the table, whatever the window. The Databricks
+// copy is loaded by a pipeline, not live, so the tab must be able to say where
+// the call data ends instead of reading as "no calls" after that.
+function outreachLatestQuery() {
+  const s = S.getSchema();
+  const q = (...parts) => parts.filter(Boolean).map(p => '`' + p + '`').join('.');
+  return `SELECT date_format(max(created_at), 'yyyy-MM-dd') AS latest
+FROM ${q(s.catalog, s.schema, 'inventory_sourcing_outreach_attempts')}
+WHERE get_json_object(meta_data, '$.source_origin') = 'marketplace'`;
+}
+
+function outreachQuery(from, to, limit) {
+  const s = S.getSchema();
+  const q = (...parts) => parts.filter(Boolean).map(p => '`' + p + '`').join('.');
+  const oa = q(s.catalog, s.schema, 'inventory_sourcing_outreach_attempts');
+  const meta = (path) => `nullif(trim(get_json_object(oa.meta_data, '${path}')), '')`;
+  const noResponse = `('user_no_response', 'bot_only_user_no_response')`;
+
+  return `SELECT
+  cast(oa.id AS string) AS id,
+  cast(oa.created_at AS string) AS createdAt,
+  date_format(oa.created_at, 'yyyy-MM-dd') AS createdDate,
+  ${meta('$.candidate_attributes.origin')} AS originCity,
+  ${meta('$.candidate_attributes.destination')} AS destinationCity,
+  ${meta('$.candidate_attributes.vehicle_type')} AS vehicleType,
+  coalesce(
+    ${meta('$.inventory_api_response.value')},
+    ${meta('$.inventory_api_response_primary.value')},
+    ${meta('$.inventory_api_response_secondary.value')}
+  ) AS inventoryId,
+  coalesce(oa.call_duration > 1, false) AS isPicked,
+  coalesce(oa.call_duration >= 10 AND oa.classification NOT IN ${noResponse}, false) AS isMeaningful
+FROM (
+  SELECT * FROM ${oa}
+  WHERE id IS NOT NULL
+    AND created_at IS NOT NULL
+    AND upper(trim(coalesce(_op, ''))) NOT IN ('D', 'DELETE')
+  QUALIFY row_number() OVER (
+    PARTITION BY id
+    ORDER BY coalesce(updated_at, created_at) DESC, ingested_at DESC
+  ) = 1
+) oa
+WHERE get_json_object(oa.meta_data, '$.source_origin') = 'marketplace'
+  AND to_date(oa.created_at) >= to_date(:p0)
+  AND to_date(oa.created_at) <= to_date(:p1)
+ORDER BY oa.created_at DESC, oa.id DESC
+LIMIT ${limit}`;
+}
+
 // FO App bids: demand_supply rows bid through the FO app, joined to demand.
 // Shape matches inventory rows so engine aging / reasons / summary reuse.
 //
@@ -524,6 +587,16 @@ function normaliseFunnel(rows) {
   return rows;
 }
 
+function normaliseOutreach(rows) {
+  for (const r of rows) {
+    r.isPicked = asBool(r.isPicked);
+    r.isMeaningful = asBool(r.isMeaningful);
+    if (r.inventoryId != null) r.inventoryId = String(r.inventoryId).trim() || null;
+    if (!r.createdDate && typeof r.createdAt === 'string') r.createdDate = r.createdAt.slice(0, 10);
+  }
+  return rows;
+}
+
 function windowFor(days) {
   const to = new Date();
   to.setUTCHours(0, 0, 0, 0);
@@ -573,11 +646,24 @@ async function runSync(opts = {}) {
     invFunnelError = e.message || String(e);
   }
 
+  let outreach = { rows: [] };
+  let outreachError = null;
+  let outreachLatest = null;
+  try {
+    outreach = await db.query(outreachQuery(window.from, window.to, limit), params, { rowLimit: limit });
+    const latest = await db.query(outreachLatestQuery(), [], { rowLimit: 1 });
+    outreachLatest = latest.rows?.[0]?.latest || null;
+  } catch (e) {
+    outreachError = e.message || String(e);
+  }
+
   const dataset = {
     demand: normalise(demand.rows, 'isFulfilled'),
     inventory: normalise(inventory.rows, 'isConverted'),
     bids: normalise(bids.rows, 'isConverted'),
     invFunnel: normaliseFunnel(invFunnel.rows),
+    outreach: normaliseOutreach(outreach.rows),
+    outreachLatest,
     // Metabase 1190 inventory-match funnel (Exact / Origin share these stages).
     funnelStages: S.getSchema().inventory.funnelStages || [
       'MATCHED', 'CALLED', 'VEHICLE_AVAILABLE', 'PLACED'
@@ -592,7 +678,8 @@ async function runSync(opts = {}) {
     demand: dataset.demand.length >= limit,
     inventory: dataset.inventory.length >= limit,
     bids: dataset.bids.length >= limit,
-    invFunnel: dataset.invFunnel.length >= limit
+    invFunnel: dataset.invFunnel.length >= limit,
+    outreach: dataset.outreach.length >= limit
   };
 
   const meta = await store.writeSnapshot(dataset, {
@@ -603,23 +690,27 @@ async function runSync(opts = {}) {
       demand: dataset.demand.length,
       inventory: dataset.inventory.length,
       bids: dataset.bids.length,
-      invFunnel: dataset.invFunnel.length
+      invFunnel: dataset.invFunnel.length,
+      outreach: dataset.outreach.length
     },
     covers: {
       demandFrom: earliest(dataset.demand),
       inventoryFrom: earliest(dataset.inventory),
       bidsFrom: earliest(dataset.bids),
-      invFunnelFrom: earliest(dataset.invFunnel)
+      invFunnelFrom: earliest(dataset.invFunnel),
+      outreachFrom: earliest(dataset.outreach)
     },
-    truncated: truncated.demand || truncated.inventory || truncated.bids || truncated.invFunnel ? truncated : null,
+    truncated: truncated.demand || truncated.inventory || truncated.bids || truncated.invFunnel || truncated.outreach ? truncated : null,
     inventoryError: inventoryError || undefined,
     bidsError: bidsError || undefined,
     invFunnelError: invFunnelError || undefined,
+    outreachError: outreachError || undefined,
+    outreachLatest: outreachLatest || undefined,
     queryMs: Date.now() - startedAt,
-    statements: 1 + (inventoryError ? 0 : 1) + (bidsError ? 0 : 1) + (invFunnelError ? 0 : 1)
+    statements: 1 + (inventoryError ? 0 : 1) + (bidsError ? 0 : 1) + (invFunnelError ? 0 : 1) + (outreachError ? 0 : 2)
   });
 
   return meta;
 }
 
-module.exports = { runSync, windowFor, bidsQuery, inventoryQuery, invFunnelQuery, DEFAULT_DAYS, MAX_ROWS };
+module.exports = { runSync, windowFor, bidsQuery, inventoryQuery, invFunnelQuery, outreachQuery, DEFAULT_DAYS, MAX_ROWS };

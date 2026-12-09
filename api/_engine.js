@@ -997,15 +997,22 @@ function drillRows(rows, entity, limit = 300) {
 // ---------------------------------------------------------------------------
 // Inventory calling funnel (Metabase dashboard 1106)
 //
-// One row per inventory created, dated by its creation. Stages are
-// Created -> Called -> Placed, always cut AI called vs Manual. The rows come
-// from _sync.js invFunnelQuery; a snapshot taken before this existed has none,
-// and the panels say "Sync" instead of reporting zero.
+//   Called   = AI calling attempts (inventory_sourcing_outreach_attempts),
+//              dated by the call.
+//   Created  = inventory created. AI: the distinct inventory ids the calls
+//              produced (the dashboard's inventory_created). Manual: inventory
+//              a PSA entered, dated by its creation.
+//   Placed   = those inventories with TLMS status PLACED.
+//
+// Only the AI agent's calls are recorded, so Manual has no Called stage -- it
+// starts at Created. Calls and inventory sit on their own dates; the date
+// filter applies to each.
+// A snapshot from before this existed has neither dataset; the panels say Sync.
 // ---------------------------------------------------------------------------
 
-// Filters that mean something on an inventory row. Bot / manual (a demand
-// attribute), shipper, material, match type and reason have nothing to attach
-// to here, so they are reported back as ignored rather than emptying the tab.
+// Filters that mean something here. Bot / manual (a demand attribute), shipper,
+// material, match type and reason have nothing to attach to, so they are
+// reported back as ignored rather than emptying the tab.
 const FUNNEL_FILTERS = [
   ['lane', 'lane'], ['superClusterLane', 'superClusterLane'],
   ['origin', 'originCity'], ['destination', 'destinationCity'],
@@ -1016,6 +1023,9 @@ const FUNNEL_FILTERS = [
   ['destinationSuperCluster', 'destinationSuperCluster']
 ];
 const FUNNEL_IGNORED = ['demandSource', 'shipper', 'materialType', 'matchType', 'reason'];
+// A call only knows its own origin / destination / vehicle. These come from the
+// inventory the call created, so a call that created none is out of reach.
+const FUNNEL_LINKED_ONLY = ['superClusterLane', 'originSuperCluster', 'destinationSuperCluster', 'laneType', 'psa', 'lsp', 'region'];
 const FUNNEL_CHANNELS = ['AI called', 'Manual'];
 const FUNNEL_GROUPS = new Set([
   'originSuperCluster', 'destinationSuperCluster', 'superClusterLane', 'psa', 'lsp',
@@ -1035,39 +1045,87 @@ function applyFunnelFilters(rows, f = {}) {
   });
 }
 
-function funnelCounts(rows) {
-  let called = 0, placed = 0, placedCalled = 0;
-  for (const r of rows) {
-    if (r.isCalled) called++;
-    if (r.isPlaced) placed++;
-    if (r.isCalled && r.isPlaced) placedCalled++;
+// Each call, joined to the inventory it created (by id) so lane type, cluster,
+// PSA and FO can be cut at the Called stage. Calls that created nothing keep
+// only what the call itself carries.
+const CALL_CACHE = new WeakMap();
+function callRows(full) {
+  const calls = full.outreach;
+  if (!Array.isArray(calls)) return null;
+  const hit = CALL_CACHE.get(calls);
+  if (hit && hit.inv === full.invFunnel) return hit.rows;
+  const byId = new Map((full.invFunnel || []).map(r => [String(r.id), r]));
+  const rows = calls.map(c => {
+    const link = c.inventoryId != null && c.inventoryId !== '' ? byId.get(String(c.inventoryId)) : null;
+    const o = {
+      ...c,
+      callSource: 'AI called',
+      lane: `${c.originCity || 'Unknown'} → ${c.destinationCity || 'Unknown'}`,
+      foundInInventory: !!link,
+      placed: !!(link && link.isPlaced)
+    };
+    if (link) {
+      o.laneType = link.laneType;
+      o.originSuperCluster = link.originSuperCluster;
+      o.destinationSuperCluster = link.destinationSuperCluster;
+      o.superClusterLane = link.superClusterLane;
+      o.region = link.region;
+      o.psa = link.psa;
+      o.lsp = link.lsp;
+    }
+    return o;
+  });
+  CALL_CACHE.set(calls, { inv: full.invFunnel, rows });
+  return rows;
+}
+
+const rateOf = (n, d) => pct(n, d);
+
+// calls: filtered call rows. manual: filtered inventory rows entered by a PSA.
+function funnelSlice(calls, manual) {
+  const created = new Set();
+  const placed = new Set();
+  let picked = 0, meaningful = 0, found = 0;
+  for (const c of calls) {
+    if (c.isPicked) picked++;
+    if (c.isMeaningful) meaningful++;
+    if (c.inventoryId != null && c.inventoryId !== '') {
+      const id = String(c.inventoryId);
+      if (!created.has(id) && c.foundInInventory) found++;
+      created.add(id);
+      if (c.placed) placed.add(id);
+    }
   }
-  const created = rows.length;
-  return {
-    created, called, placed, placedCalled,
-    calledRate: pct(called, created),
-    placedRate: pct(placed, created),
-    placedOfCalledRate: pct(placedCalled, called)
+  const ai = {
+    called: calls.length, picked, meaningful,
+    created: created.size, placed: placed.size,
+    pickRate: rateOf(picked, calls.length),
+    meaningfulRate: rateOf(meaningful, calls.length),
+    callToInventoryRate: rateOf(created.size, calls.length),
+    placedRate: rateOf(placed.size, created.size)
   };
+  const man = {
+    called: null, picked: null, meaningful: null,
+    created: manual.length,
+    placed: manual.filter(r => r.isPlaced).length
+  };
+  man.placedRate = rateOf(man.placed, man.created);
+  const total = {
+    called: ai.called, picked, meaningful,
+    created: ai.created + man.created,
+    placed: ai.placed + man.placed,
+    pickRate: ai.pickRate, meaningfulRate: ai.meaningfulRate,
+    callToInventoryRate: ai.callToInventoryRate
+  };
+  total.placedRate = rateOf(total.placed, total.created);
+  return { ...total, channels: { 'AI called': ai, Manual: man }, linkedIds: created.size, linkedFound: found };
 }
 
-// AI called and Manual always sit under the headline so no panel can show a
-// total without the split the tab exists for.
-function funnelSlice(rows) {
-  const channels = {};
-  for (const c of FUNNEL_CHANNELS) {
-    channels[c] = funnelCounts(rows.filter(r => (r.callSource === 'AI called' ? 'AI called' : 'Manual') === c));
-  }
-  return { ...funnelCounts(rows), channels };
-}
-
-function funnelStageRows(c) {
-  const top = c.created;
-  const steps = [
-    ['Inventory created', c.created],
-    ['Called', c.called],
-    ['Placed', c.placed]
-  ];
+function funnelStageRows(c, withCalled = true) {
+  const steps = [];
+  if (withCalled && c.called != null) steps.push(['Called', c.called]);
+  steps.push(['Inventory created', c.created], ['Placed', c.placed]);
+  const top = Math.max(...steps.map(s => s[1]), 0);
   return steps.map(([stage, count], i) => {
     const prev = i === 0 ? count : steps[i - 1][1];
     return {
@@ -1084,56 +1142,68 @@ function funnelLaneKey(r) {
 }
 
 function runFunnelSpec(spec, full) {
-  const all = full.invFunnel;
-  if (!Array.isArray(all)) {
-    return { needsSync: true, rows: [], unavailable: 'This tab needs inventory-level data that the last sync did not pull. Press Sync to load it.' };
+  const inv = full.invFunnel;
+  const calls = callRows(full);
+  if (!Array.isArray(inv) && !Array.isArray(calls)) {
+    return { needsSync: true, rows: [], unavailable: 'This tab needs inventory and AI-calling data that the last sync did not pull. Press Sync to load it.' };
   }
-  const rows = applyFunnelFilters(all, spec.filters);
-  const ignored = FUNNEL_IGNORED.filter(k => Array.isArray(spec.filters?.[k]) && spec.filters[k].length);
+  const f = spec.filters || {};
+  const callsIn = applyFunnelFilters(calls || [], f);
+  const manualIn = applyFunnelFilters((inv || []).filter(r => r.callSource !== 'AI called'), f);
+  const invIn = applyFunnelFilters(inv || [], f);
+  const ignored = FUNNEL_IGNORED.filter(k => Array.isArray(f[k]) && f[k].length);
+  const linkedOnly = FUNNEL_LINKED_ONLY.filter(k => Array.isArray(f[k]) && f[k].length);
+  const callsThrough = full.outreachLatest || null;
+  const callsMissing = !Array.isArray(calls);
+  const common = { ignoredFilters: ignored, linkedOnlyFilters: linkedOnly, callsThrough, callsMissing };
 
   switch (spec.kind) {
     case 'invFunnel': {
       const lanes = {};
       for (const key of ['Power lane', 'Non power lane', 'Lane not tagged']) {
-        lanes[key] = funnelSlice(rows.filter(r => funnelLaneKey(r) === key));
+        lanes[key] = funnelSlice(callsIn.filter(r => funnelLaneKey(r) === key), manualIn.filter(r => funnelLaneKey(r) === key));
       }
-      const total = funnelSlice(rows);
+      const total = funnelSlice(callsIn, manualIn);
       return {
-        total,
-        lanes,
+        total, lanes,
         stages: funnelStageRows(total),
-        channelStages: Object.fromEntries(FUNNEL_CHANNELS.map(c => [c, funnelStageRows(total.channels[c])])),
-        ignoredFilters: ignored
+        channelStages: {
+          'AI called': funnelStageRows(total.channels['AI called']),
+          Manual: funnelStageRows(total.channels.Manual, false)
+        },
+        reconcile: {
+          callsWithInventoryId: total.linkedIds,
+          foundInInventory: total.linkedFound,
+          aiInventoryRows: invIn.filter(r => r.callSource === 'AI called').length
+        },
+        ...common
       };
     }
     case 'invFunnelGroup': {
       const dim = FUNNEL_GROUPS.has(spec.groupBy) ? spec.groupBy : null;
       if (!dim) throw new Error(`Cannot break the calling funnel down by "${spec.groupBy}"`);
       const field = DIM_FIELD[dim] || dim;
-      const map = new Map();
-      for (const r of rows) {
+      const keyOf = r => {
         let k = field === 'laneType' ? funnelLaneKey(r) : r[field];
         if (k == null || k === '') k = 'Unknown';
-        k = String(k);
-        if (!map.has(k)) map.set(k, []);
-        map.get(k).push(r);
-      }
-      let out = [...map.entries()].map(([key, g]) => ({ key, ...funnelSlice(g) }));
-      out.sort((a, b) => b.created - a.created || (a.key < b.key ? -1 : 1));
+        return String(k);
+      };
+      const callMap = new Map(), manMap = new Map(), keys = new Set();
+      for (const r of callsIn) { const k = keyOf(r); keys.add(k); if (!callMap.has(k)) callMap.set(k, []); callMap.get(k).push(r); }
+      for (const r of manualIn) { const k = keyOf(r); keys.add(k); if (!manMap.has(k)) manMap.set(k, []); manMap.get(k).push(r); }
+      let out = [...keys].map(key => ({ key, ...funnelSlice(callMap.get(key) || [], manMap.get(key) || []) }));
+      out.sort((a, b) => (b.called || 0) + b.created - ((a.called || 0) + a.created) || (a.key < b.key ? -1 : 1));
       const limit = limitOf(spec, 20);
       if (limit) out = out.slice(0, limit);
-      return { rows: out, ignoredFilters: ignored };
+      return { rows: out, ...common };
     }
     case 'invFunnelTrend': {
       const grain = spec.grain || 'day';
-      const map = new Map();
-      for (const r of rows) {
-        const k = periodKey(r.createdDate, grain);
-        if (!map.has(k)) map.set(k, []);
-        map.get(k).push(r);
-      }
-      const out = [...map.entries()].map(([period, g]) => {
-        const c = funnelSlice(g);
+      const callBy = new Map(), manBy = new Map(), periods = new Set();
+      for (const r of callsIn) { const k = periodKey(r.createdDate, grain); periods.add(k); if (!callBy.has(k)) callBy.set(k, []); callBy.get(k).push(r); }
+      for (const r of manualIn) { const k = periodKey(r.createdDate, grain); periods.add(k); if (!manBy.has(k)) manBy.set(k, []); manBy.get(k).push(r); }
+      const out = [...periods].map(period => {
+        const c = funnelSlice(callBy.get(period) || [], manBy.get(period) || []);
         return {
           period,
           total: c.created, success: c.placed, failed: c.created - c.placed, rate: c.placedRate,
@@ -1142,19 +1212,19 @@ function runFunnelSpec(spec, full) {
           aiPlaced: c.channels['AI called'].placed, manualPlaced: c.channels.Manual.placed
         };
       }).sort((a, b) => (a.period < b.period ? -1 : 1));
-      return { rows: out, ignoredFilters: ignored };
+      return { rows: out, ...common };
     }
     case 'invFunnelRows': {
       const limit = limitOf(spec, 150);
-      const sorted = [...rows].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      const sorted = [...invIn].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
       const out = (limit ? sorted.slice(0, limit) : sorted).map(r => ({
         id: r.id, createdAt: r.createdAt, lsp: r.lsp, psa: r.psa,
         callSource: r.callSource, laneType: r.laneType, lane: r.lane,
         originSuperCluster: r.originSuperCluster, destinationSuperCluster: r.destinationSuperCluster,
         vehicleType: r.vehicleType, matchedCount: r.matchedCount, calledCount: r.calledCount,
-        stage: r.isPlaced ? 'Placed' : (r.isCalled ? 'Called' : 'Created')
+        stage: r.isPlaced ? 'Placed' : 'Created'
       }));
-      return { rows: out, totalMatched: rows.length, ignoredFilters: ignored };
+      return { rows: out, totalMatched: invIn.length, ...common };
     }
     default:
       throw new Error(`Unknown funnel metric "${spec.kind}"`);
@@ -1230,7 +1300,10 @@ function filterOptions(filters = {}, dataset = null) {
   };
   // Inventory created has its own PSAs, FOs and clusters -- inventory that never
   // matched a demand would otherwise be unreachable from the filter chips.
-  const f = applyFunnelFilters(full.invFunnel || [], window);
+  const f = [
+    ...applyFunnelFilters(full.invFunnel || [], window),
+    ...applyFunnelFilters(callRows(full) || [], window)
+  ];
   for (const [key, field] of FUNNEL_FILTERS) {
     if (!(key in out)) continue;
     out[key] = merge(out[key], distinct(f, field));

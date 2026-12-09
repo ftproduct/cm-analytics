@@ -59,6 +59,15 @@ module.exports = async (req, res) => {
   if (snapshotMeta?.invFunnelError) {
     out.cache.warnings.push(`The inventory calling funnel query failed on the last sync, so that tab is empty rather than zero: ${snapshotMeta.invFunnelError}`);
   }
+  if (snapshotMeta?.outreachError) {
+    out.cache.warnings.push(`The AI calling query failed on the last sync, so the Called stage of the calling funnel is empty rather than zero: ${snapshotMeta.outreachError}`);
+  }
+  if (snapshotMeta?.outreachLatest) {
+    const ageDays = (Date.now() - Date.parse(snapshotMeta.outreachLatest + 'T00:00:00Z')) / 86400000;
+    if (ageDays > 3) {
+      out.cache.warnings.push(`AI calling data in Databricks ends on ${snapshotMeta.outreachLatest}. The Called stage of the calling funnel shows nothing after that date until the outreach table is refreshed.`);
+    }
+  }
   if (snapshotMeta?.truncated) {
     out.cache.warnings.push('The last sync hit its row limit, so the snapshot covers a shorter window than requested. Raise MA_SYNC_MAX_ROWS or reduce MA_SYNC_DAYS.');
   }

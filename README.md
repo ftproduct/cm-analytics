@@ -293,29 +293,40 @@ time versus conversion**, which in practice is the single clearest controllable
 lever on the supply side.
 
 ### Calling funnel
-Inventory created → called → placed, always split **AI called vs Manual** and
-**Power lane vs Non power lane** (Metabase dashboard 1106). The grain is one row
-per inventory created, dated by when it was created — not by the demand it later
-matched, which is what the Inventory tab does. The same filters apply (dates,
-origin / destination supercluster, supercluster lane, power lane, called by,
-PSA, FO, vehicle). Bot / manual, shipper, material and match type describe a
-demand rather than an inventory, so the tab says when one of those is set and
-leaves it out.
+**Called → Inventory created → Placed**, always split **AI called vs Manual** and
+**Power lane vs Non power lane** (Metabase dashboard 1106), with breakdowns by
+origin, PSA and FO and a trend. The usual filters apply (dates, supercluster,
+supercluster lane, power lane, called by, PSA, FO, vehicle). Bot / manual,
+shipper, material and match type describe a demand, so the tab says when one is
+set and leaves it out.
 
-- **Created** — a `phase2poc_trip_location_mapping_static` row with
-  `entry_type = 'INVENTORY'`, reduced to its latest version per `id`.
-- **Called** — at least one demand match on that inventory (`demand_supply.inventory_id`)
-  was called, directly or through another demand's call.
-- **Placed** — TLMS `status = 'PLACED'`, the dashboard's `inventory_status`.
-- **AI called** — TLMS `inventory_type` is one of `inventory.aiInventoryTypes`
-  (default `["live"]`); everything else is Manual. In the 43-inventory Metabase
-  export this agreed with `inventory_created_by_type` on every row.
+- **Called** — AI calling attempts: `ftverse.inventory_sourcing_outreach_attempts`
+  (the Databricks copy of Postgres `outreach_attempts`), `source_origin =
+  'marketplace'`, one row per call id, dated by the call. *Picked* is
+  `call_duration > 1`; *meaningful* is `call_duration >= 10` with a real
+  response — the same rules as the dashboard.
+- **Created** — AI: the distinct inventory ids on those calls
+  (`meta_data.inventory_api_response`, `_primary`, `_secondary`). Manual:
+  `phase2poc_trip_location_mapping_static` rows with `entry_type = 'INVENTORY'`
+  that are not AI, dated by creation.
+- **Placed** — TLMS `status = 'PLACED'` for those inventories.
+- **AI vs Manual** — TLMS `inventory_type` in `inventory.aiInventoryTypes`
+  (default `["live"]`) is AI; the rest is Manual.
+- **Manual has no Called stage.** Only the AI agent's calls are recorded, so
+  Manual starts at Created.
 - **Power lane** — the inventory's own `is_liquid_lane`, falling back to its
-  matched demands'. Origin / destination supercluster come from the matched
-  demands, falling back to the first cluster on the inventory.
-- **PSA** — TLMS `updated_by`.
+  matched demands'. A call carries only origin, destination and vehicle, so lane
+  type, supercluster, PSA and FO are read from the inventory the call created;
+  calls that created none show as *Lane not tagged* / *Unknown*, and the tab
+  says when a chip can only reach linked calls.
 
-A snapshot taken before this tab existed has no inventory rows; the tab says so
+**Freshness.** The Databricks outreach table is loaded by a pipeline, not live.
+The last load ended on 2026-10-29, so a date range past that shows no calls for
+the later days; the tab and the Setup warnings say where the call data ends.
+The call → inventory link is checked on every view: inventory ids on calls that
+are not in the inventory table are counted and reported.
+
+A snapshot taken before this tab existed has none of this data; the tab says so
 and asks for a Sync instead of showing zeros.
 
 ### Demand ↔ supply

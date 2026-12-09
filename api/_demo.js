@@ -391,7 +391,35 @@ function build() {
     }
   }
 
-  CACHE = { demand, inventory, bids: [], invFunnel, generatedAt: new Date().toISOString(), funnelStages: FUNNEL_STAGES };
+  // AI calling attempts. Every AI inventory came from one linked call; many
+  // more calls ended without creating inventory. Own stream, like invFunnel.
+  const cr = rng(20261107);
+  const outreach = [];
+  let callSeq = 0;
+  const callAt = (row) => row.createdAt;
+  for (const row of invFunnel) {
+    if (row.callSource !== 'AI called') continue;
+    outreach.push({
+      id: String(++callSeq), createdAt: callAt(row), createdDate: row.createdDate,
+      originCity: row.originCity, destinationCity: row.destinationCity, vehicleType: row.vehicleType,
+      inventoryId: row.id, isPicked: true, isMeaningful: true
+    });
+    const extra = 2 + Math.floor(cr() * 4);
+    for (let i = 0; i < extra; i++) {
+      const o = pick(CITIES, cr);
+      let dst = pick(CITIES, cr);
+      let guard = 0;
+      while (dst.city === o.city && guard++ < 5) dst = pick(CITIES, cr);
+      const picked = cr() < 0.64;
+      outreach.push({
+        id: String(++callSeq), createdAt: callAt(row), createdDate: row.createdDate,
+        originCity: o.city, destinationCity: dst.city, vehicleType: pick(VEHICLES, cr).name,
+        inventoryId: null, isPicked: picked, isMeaningful: picked && cr() < 0.55
+      });
+    }
+  }
+
+  CACHE = { demand, inventory, bids: [], invFunnel, outreach, outreachLatest: isoDay(today), generatedAt: new Date().toISOString(), funnelStages: FUNNEL_STAGES };
   return CACHE;
 }
 
