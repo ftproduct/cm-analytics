@@ -341,7 +341,57 @@ function build() {
     }
   }
 
-  CACHE = { demand, inventory, bids: [], generatedAt: new Date().toISOString(), funnelStages: FUNNEL_STAGES };
+  // Inventory calling funnel: one row per inventory created. AI calling is a
+  // minority channel, a bit better at getting inventory called and placed; power
+  // lanes place better than the rest. Separate stream so the other datasets'
+  // seeded numbers do not move.
+  const fr = rng(20261106);
+  const invFunnel = [];
+  let funnelSeq = 0;
+  for (let d = 0; d < DAYS; d++) {
+    const date = new Date(today.getTime() - (DAYS - 1 - d) * 86400000);
+    const n = Math.round((5 + fr() * 5) * dayFactor(d, date));
+    for (let i = 0; i < n; i++) {
+      const o = pick(CITIES, fr);
+      let dst = pick(CITIES, fr);
+      let guard = 0;
+      while (dst.city === o.city && guard++ < 5) dst = pick(CITIES, fr);
+      const psa = pick(PSAS, fr);
+      const ai = fr() < 0.22;
+      const power = fr() < 0.45;
+      const createdAt = new Date(date.getTime() + (8 + Math.floor(fr() * 12)) * 3600000);
+      const matched = Math.floor(fr() * 12);
+      const calledP = (ai ? 0.78 : 0.58) + (power ? 0.1 : 0);
+      const isCalled = matched > 0 && fr() < calledP;
+      const calledCount = isCalled ? 1 + Math.floor(fr() * Math.min(matched, 6)) : 0;
+      const placedP = (isCalled ? (ai ? 0.34 : 0.27) : 0.02) + (power ? 0.1 : 0);
+      invFunnel.push({
+        id: 'INV-' + String(++funnelSeq).padStart(6, '0'),
+        createdAt: createdAt.toISOString(),
+        createdDate: isoDay(date),
+        lsp: FO_NAMES[funnelSeq % FO_NAMES.length],
+        psa: ai ? 'freightbot@demo.example' : psa.name,
+        vehicleType: pick(VEHICLES, fr).name,
+        grade: null,
+        originCity: o.city, destinationCity: dst.city,
+        lane: `${o.city} → ${dst.city}`,
+        originSuperCluster: o.city, destinationSuperCluster: dst.city,
+        laneType: power ? 'Power lane' : 'Non power lane',
+        callSource: ai ? 'AI called' : 'Manual',
+        inventoryType: ai ? 'live' : 'manual',
+        inventoryStatus: fr() < placedP ? 'PLACED' : 'OPEN',
+        matchedCount: matched,
+        exactMatchedCount: Math.floor(matched * fr() * 0.4),
+        calledCount,
+        isCalled,
+        isPlaced: false
+      });
+      const last = invFunnel[invFunnel.length - 1];
+      last.isPlaced = last.inventoryStatus === 'PLACED';
+    }
+  }
+
+  CACHE = { demand, inventory, bids: [], invFunnel, generatedAt: new Date().toISOString(), funnelStages: FUNNEL_STAGES };
   return CACHE;
 }
 

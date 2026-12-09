@@ -994,12 +994,180 @@ function drillRows(rows, entity, limit = 300) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Inventory calling funnel (Metabase dashboard 1106)
+//
+// One row per inventory created, dated by its creation. Stages are
+// Created -> Called -> Placed, always cut AI called vs Manual. The rows come
+// from _sync.js invFunnelQuery; a snapshot taken before this existed has none,
+// and the panels say "Sync" instead of reporting zero.
+// ---------------------------------------------------------------------------
+
+// Filters that mean something on an inventory row. Bot / manual (a demand
+// attribute), shipper, material, match type and reason have nothing to attach
+// to here, so they are reported back as ignored rather than emptying the tab.
+const FUNNEL_FILTERS = [
+  ['lane', 'lane'], ['superClusterLane', 'superClusterLane'],
+  ['origin', 'originCity'], ['destination', 'destinationCity'],
+  ['region', 'region'], ['psa', 'psa'], ['lsp', 'lsp'],
+  ['vehicleType', 'vehicleType'], ['laneType', 'laneType'],
+  ['callSource', 'callSource'],
+  ['originSuperCluster', 'originSuperCluster'],
+  ['destinationSuperCluster', 'destinationSuperCluster']
+];
+const FUNNEL_IGNORED = ['demandSource', 'shipper', 'materialType', 'matchType', 'reason'];
+const FUNNEL_CHANNELS = ['AI called', 'Manual'];
+const FUNNEL_GROUPS = new Set([
+  'originSuperCluster', 'destinationSuperCluster', 'superClusterLane', 'psa', 'lsp',
+  'vehicleType', 'region', 'laneType', 'callSource', 'lane', 'origin', 'destination'
+]);
+
+function applyFunnelFilters(rows, f = {}) {
+  const from = f.from || null;
+  const to = f.to || null;
+  return rows.filter(r => {
+    if (from && r.createdDate < from) return false;
+    if (to && r.createdDate > to) return false;
+    for (const [key, field] of FUNNEL_FILTERS) {
+      if (!inList(f[key], r[field])) return false;
+    }
+    return true;
+  });
+}
+
+function funnelCounts(rows) {
+  let called = 0, placed = 0, placedCalled = 0;
+  for (const r of rows) {
+    if (r.isCalled) called++;
+    if (r.isPlaced) placed++;
+    if (r.isCalled && r.isPlaced) placedCalled++;
+  }
+  const created = rows.length;
+  return {
+    created, called, placed, placedCalled,
+    calledRate: pct(called, created),
+    placedRate: pct(placed, created),
+    placedOfCalledRate: pct(placedCalled, called)
+  };
+}
+
+// AI called and Manual always sit under the headline so no panel can show a
+// total without the split the tab exists for.
+function funnelSlice(rows) {
+  const channels = {};
+  for (const c of FUNNEL_CHANNELS) {
+    channels[c] = funnelCounts(rows.filter(r => (r.callSource === 'AI called' ? 'AI called' : 'Manual') === c));
+  }
+  return { ...funnelCounts(rows), channels };
+}
+
+function funnelStageRows(c) {
+  const top = c.created;
+  const steps = [
+    ['Inventory created', c.created],
+    ['Called', c.called],
+    ['Placed', c.placed]
+  ];
+  return steps.map(([stage, count], i) => {
+    const prev = i === 0 ? count : steps[i - 1][1];
+    return {
+      stage, count,
+      fromTop: pct(count, top),
+      fromPrev: i === 0 ? 100 : pct(count, prev),
+      dropOff: i === 0 ? 0 : Math.max(0, prev - count)
+    };
+  });
+}
+
+function funnelLaneKey(r) {
+  return r.laneType === 'Power lane' || r.laneType === 'Non power lane' ? r.laneType : 'Lane not tagged';
+}
+
+function runFunnelSpec(spec, full) {
+  const all = full.invFunnel;
+  if (!Array.isArray(all)) {
+    return { needsSync: true, rows: [], unavailable: 'This tab needs inventory-level data that the last sync did not pull. Press Sync to load it.' };
+  }
+  const rows = applyFunnelFilters(all, spec.filters);
+  const ignored = FUNNEL_IGNORED.filter(k => Array.isArray(spec.filters?.[k]) && spec.filters[k].length);
+
+  switch (spec.kind) {
+    case 'invFunnel': {
+      const lanes = {};
+      for (const key of ['Power lane', 'Non power lane', 'Lane not tagged']) {
+        lanes[key] = funnelSlice(rows.filter(r => funnelLaneKey(r) === key));
+      }
+      const total = funnelSlice(rows);
+      return {
+        total,
+        lanes,
+        stages: funnelStageRows(total),
+        channelStages: Object.fromEntries(FUNNEL_CHANNELS.map(c => [c, funnelStageRows(total.channels[c])])),
+        ignoredFilters: ignored
+      };
+    }
+    case 'invFunnelGroup': {
+      const dim = FUNNEL_GROUPS.has(spec.groupBy) ? spec.groupBy : null;
+      if (!dim) throw new Error(`Cannot break the calling funnel down by "${spec.groupBy}"`);
+      const field = DIM_FIELD[dim] || dim;
+      const map = new Map();
+      for (const r of rows) {
+        let k = field === 'laneType' ? funnelLaneKey(r) : r[field];
+        if (k == null || k === '') k = 'Unknown';
+        k = String(k);
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push(r);
+      }
+      let out = [...map.entries()].map(([key, g]) => ({ key, ...funnelSlice(g) }));
+      out.sort((a, b) => b.created - a.created || (a.key < b.key ? -1 : 1));
+      const limit = limitOf(spec, 20);
+      if (limit) out = out.slice(0, limit);
+      return { rows: out, ignoredFilters: ignored };
+    }
+    case 'invFunnelTrend': {
+      const grain = spec.grain || 'day';
+      const map = new Map();
+      for (const r of rows) {
+        const k = periodKey(r.createdDate, grain);
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push(r);
+      }
+      const out = [...map.entries()].map(([period, g]) => {
+        const c = funnelSlice(g);
+        return {
+          period,
+          total: c.created, success: c.placed, failed: c.created - c.placed, rate: c.placedRate,
+          called: c.called,
+          aiCreated: c.channels['AI called'].created, manualCreated: c.channels.Manual.created,
+          aiPlaced: c.channels['AI called'].placed, manualPlaced: c.channels.Manual.placed
+        };
+      }).sort((a, b) => (a.period < b.period ? -1 : 1));
+      return { rows: out, ignoredFilters: ignored };
+    }
+    case 'invFunnelRows': {
+      const limit = limitOf(spec, 150);
+      const sorted = [...rows].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      const out = (limit ? sorted.slice(0, limit) : sorted).map(r => ({
+        id: r.id, createdAt: r.createdAt, lsp: r.lsp, psa: r.psa,
+        callSource: r.callSource, laneType: r.laneType, lane: r.lane,
+        originSuperCluster: r.originSuperCluster, destinationSuperCluster: r.destinationSuperCluster,
+        vehicleType: r.vehicleType, matchedCount: r.matchedCount, calledCount: r.calledCount,
+        stage: r.isPlaced ? 'Placed' : (r.isCalled ? 'Called' : 'Created')
+      }));
+      return { rows: out, totalMatched: rows.length, ignoredFilters: ignored };
+    }
+    default:
+      throw new Error(`Unknown funnel metric "${spec.kind}"`);
+  }
+}
+
 // Distinct values for the filter comboboxes, ordered by volume.
 function filterOptions(filters = {}, dataset = null) {
   const full = dataset || build();
   ensureDerivedFields(full.demand);
   ensureDerivedFields(full.inventory);
   ensureDerivedFields(full.bids);
+  ensureDerivedFields(full.invFunnel);
   const data = scopeInventory(full);
   const window = { from: filters.from, to: filters.to };
   const d = applyFilters(data.demand, 'demand', window);
@@ -1019,7 +1187,7 @@ function filterOptions(filters = {}, dataset = null) {
     for (const x of [...a, ...b]) m.set(x.value, (m.get(x.value) || 0) + x.count);
     return [...m.entries()].sort((x, y) => y[1] - x[1]).map(([value, count]) => ({ value, count }));
   };
-  return {
+  const out = {
     lane: merge(merge(distinct(d, 'lane'), distinct(i, 'lane')), distinct(b, 'lane')).slice(0, 250),
     superClusterLane: merge(
       merge(distinct(d, 'superClusterLane'), distinct(i, 'superClusterLane')),
@@ -1060,6 +1228,14 @@ function filterOptions(filters = {}, dataset = null) {
     inventoryReason: distinct(i.filter(r => !r.isConverted), 'nonConversionReason'),
     bidReason: distinct(b.filter(r => !r.isConverted), 'nonConversionReason')
   };
+  // Inventory created has its own PSAs, FOs and clusters -- inventory that never
+  // matched a demand would otherwise be unreachable from the filter chips.
+  const f = applyFunnelFilters(full.invFunnel || [], window);
+  for (const [key, field] of FUNNEL_FILTERS) {
+    if (!(key in out)) continue;
+    out[key] = merge(out[key], distinct(f, field));
+  }
+  return out;
 }
 
 // A limit of 0 means "every group" -- distinct from "no limit supplied", which
@@ -1076,6 +1252,10 @@ function runSpec(spec, dataset = null) {
   ensureDerivedFields(full.demand);
   ensureDerivedFields(full.inventory);
   ensureDerivedFields(full.bids);
+  ensureDerivedFields(full.invFunnel);
+  if (typeof spec.kind === 'string' && spec.kind.startsWith('invFunnel')) {
+    return runFunnelSpec(spec, full);
+  }
   const data = scopeInventory(full);
   const entity = spec.entity === 'inventory'
     ? 'inventory'
@@ -1182,6 +1362,6 @@ function runSpec(spec, dataset = null) {
 }
 
 module.exports = {
-  runSpec, filterOptions, shiftWindow, applyFilters, ensureDerivedFields,
+  runSpec, filterOptions, shiftWindow, applyFilters, applyFunnelFilters, ensureDerivedFields,
   AGING_BUCKETS, BID_ACT_BUCKETS, OFFICE_HOURS_ORDER, officeHoursBucket
 };

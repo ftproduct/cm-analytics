@@ -56,6 +56,9 @@ module.exports = async (req, res) => {
   if (snapshotMeta?.bidsError) {
     out.cache.warnings.push(`The FO App bids query failed on the last sync, so that tab is empty rather than zero: ${snapshotMeta.bidsError}`);
   }
+  if (snapshotMeta?.invFunnelError) {
+    out.cache.warnings.push(`The inventory calling funnel query failed on the last sync, so that tab is empty rather than zero: ${snapshotMeta.invFunnelError}`);
+  }
   if (snapshotMeta?.truncated) {
     out.cache.warnings.push('The last sync hit its row limit, so the snapshot covers a shorter window than requested. Raise MA_SYNC_MAX_ROWS or reduce MA_SYNC_DAYS.');
   }

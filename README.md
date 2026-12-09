@@ -292,6 +292,32 @@ non-conversion reason breakdown, per-PSA and per-LSP conversion — and **respon
 time versus conversion**, which in practice is the single clearest controllable
 lever on the supply side.
 
+### Calling funnel
+Inventory created → called → placed, always split **AI called vs Manual** and
+**Power lane vs Non power lane** (Metabase dashboard 1106). The grain is one row
+per inventory created, dated by when it was created — not by the demand it later
+matched, which is what the Inventory tab does. The same filters apply (dates,
+origin / destination supercluster, supercluster lane, power lane, called by,
+PSA, FO, vehicle). Bot / manual, shipper, material and match type describe a
+demand rather than an inventory, so the tab says when one of those is set and
+leaves it out.
+
+- **Created** — a `phase2poc_trip_location_mapping_static` row with
+  `entry_type = 'INVENTORY'`, reduced to its latest version per `id`.
+- **Called** — at least one demand match on that inventory (`demand_supply.inventory_id`)
+  was called, directly or through another demand's call.
+- **Placed** — TLMS `status = 'PLACED'`, the dashboard's `inventory_status`.
+- **AI called** — TLMS `inventory_type` is one of `inventory.aiInventoryTypes`
+  (default `["live"]`); everything else is Manual. In the 43-inventory Metabase
+  export this agreed with `inventory_created_by_type` on every row.
+- **Power lane** — the inventory's own `is_liquid_lane`, falling back to its
+  matched demands'. Origin / destination supercluster come from the matched
+  demands, falling back to the first cluster on the inventory.
+- **PSA** — TLMS `updated_by`.
+
+A snapshot taken before this tab existed has no inventory rows; the tab says so
+and asks for a Sync instead of showing zeros.
+
 ### Demand ↔ supply
 The tab worth having. For every lane it pairs unfilled demand against unbooked
 trucks *in the same window* and reports the **matchable** count: trips that

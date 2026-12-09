@@ -244,6 +244,100 @@ ORDER BY d.created_at DESC, ds.id DESC
 LIMIT ${limit}`;
 }
 
+// Inventory calling funnel: one row per inventory created (TLMS entry_type
+// INVENTORY), dated by when the inventory was created -- not by the demand it
+// later matched, which is the grain of the Inventory tab. Mirrors Metabase
+// dashboard 1106 ("Inventory funnel call to inv created").
+//
+//   Created  = the TLMS row.
+//   Called   = at least one demand match on this inventory was called, directly
+//              or through another demand's call (same test as the Inventory tab).
+//   Placed   = TLMS status PLACED -- the dashboard's inventory_status.
+//
+// AI vs manual is TLMS inventory_type: the types listed in
+// inventory.aiInventoryTypes (default "live") are AI Calling, everything else is
+// a PSA entering it by hand. In the 43-inventory Metabase export that split
+// agreed with the dashboard's inventory_created_by_type on every row.
+//
+// TLMS is a CDC table, so each id is reduced to its latest version first.
+// Power lane is the inventory's own flag, falling back to its matched demands
+// when TLMS leaves it blank. Origin / destination supercluster come from the
+// matched demands (the only place the supercluster is stored), falling back to
+// the first cluster named on the inventory so unmatched inventory still lands
+// somewhere instead of dropping out of the cluster filters.
+function invFunnelQuery(from, to, limit) {
+  const s = S.getSchema();
+  const q = (...parts) => parts.filter(Boolean).map(p => '`' + p + '`').join('.');
+  const mb = q(s.catalog, s.schema, 'phase2poc_trip_location_mapping_static');
+  const ds = q(s.catalog, s.schema, 'phase2poc_demand_supply');
+  const demand = q(s.catalog, s.schema, 'phase2poc_demand');
+  const boolTrue = (expr) =>
+    `lower(trim(cast(${expr} AS string))) IN ('true', '1', 't', 'yes', 'y')`;
+  const aiTypes = (s.inventory.aiInventoryTypes || ['live'])
+    .map(v => `'${String(v).trim().toLowerCase().replace(/'/g, "''")}'`);
+  const firstCluster = (c) =>
+    `nullif(trim(split(regexp_replace(cast(${c} AS string), '[{}"]', ''), ',')[0]), '')`;
+
+  return `SELECT
+  cast(t.id AS string) AS id,
+  cast(t.created_at AS string) AS createdAt,
+  date_format(t.created_at, 'yyyy-MM-dd') AS createdDate,
+  nullif(trim(t.fo_name), '') AS lsp,
+  nullif(trim(t.updated_by), '') AS psa,
+  nullif(trim(t.truck_type), '') AS vehicleType,
+  nullif(trim(t.grade), '') AS grade,
+  nullif(trim(t.origin), '') AS originCity,
+  nullif(trim(t.destination), '') AS destinationCity,
+  concat(coalesce(nullif(trim(t.origin), ''), 'Unknown'), ' → ', coalesce(nullif(trim(t.destination), ''), 'Unknown')) AS lane,
+  coalesce(a.origin_sc, ${firstCluster('t.origin_clusters')}) AS originSuperCluster,
+  coalesce(a.destination_sc, ${firstCluster('t.destination_clusters')}) AS destinationSuperCluster,
+  CASE
+    WHEN t.is_liquid_lane IS NOT NULL AND trim(cast(t.is_liquid_lane AS string)) <> ''
+      THEN CASE WHEN ${boolTrue('t.is_liquid_lane')} THEN 'Power lane' ELSE 'Non power lane' END
+    WHEN a.any_power IS NOT NULL
+      THEN CASE WHEN a.any_power = 1 THEN 'Power lane' ELSE 'Non power lane' END
+    ELSE NULL
+  END AS laneType,
+  CASE WHEN lower(trim(coalesce(t.inventory_type, ''))) IN (${aiTypes.join(', ')})
+    THEN 'AI called' ELSE 'Manual' END AS callSource,
+  lower(trim(coalesce(t.inventory_type, ''))) AS inventoryType,
+  upper(trim(coalesce(t.status, ''))) AS inventoryStatus,
+  coalesce(a.matched, 0) AS matchedCount,
+  coalesce(a.exact_matched, 0) AS exactMatchedCount,
+  coalesce(a.called, 0) AS calledCount,
+  coalesce(a.called, 0) > 0 AS isCalled,
+  upper(trim(coalesce(t.status, ''))) = 'PLACED' AS isPlaced
+FROM (
+  SELECT * FROM ${mb}
+  WHERE id IS NOT NULL
+    AND created_at IS NOT NULL
+    AND upper(trim(coalesce(entry_type, ''))) = 'INVENTORY'
+  QUALIFY row_number() OVER (
+    PARTITION BY id
+    ORDER BY coalesce(transact_change_timestamp, updated_at, created_at) DESC
+  ) = 1
+) t
+LEFT JOIN (
+  SELECT
+    ds.inventory_id AS inventory_id,
+    count(*) AS matched,
+    sum(CASE WHEN upper(trim(coalesce(ds.inventory_lane_origin_match_type, ''))) = 'LANE' THEN 1 ELSE 0 END) AS exact_matched,
+    sum(CASE WHEN ${boolTrue('ds.is_called')} OR ds.call_source_ds_id IS NOT NULL THEN 1 ELSE 0 END) AS called,
+    max(d.origin_super_cluster_name) AS origin_sc,
+    max(d.destination_super_cluster_name) AS destination_sc,
+    max(CASE WHEN d.is_liquid_lane IS NULL THEN NULL WHEN ${boolTrue('d.is_liquid_lane')} THEN 1 ELSE 0 END) AS any_power
+  FROM ${ds} ds
+  LEFT JOIN ${demand} d ON d.id = ds.demand_id
+  WHERE ds.inventory_id IS NOT NULL
+  GROUP BY ds.inventory_id
+) a
+  ON a.inventory_id = t.id
+WHERE to_date(t.created_at) >= to_date(:p0)
+  AND to_date(t.created_at) <= to_date(:p1)
+ORDER BY t.created_at DESC, t.id DESC
+LIMIT ${limit}`;
+}
+
 // FO App bids: demand_supply rows bid through the FO app, joined to demand.
 // Shape matches inventory rows so engine aging / reasons / summary reuse.
 //
@@ -414,6 +508,22 @@ function normalise(rows, okField) {
   return rows;
 }
 
+// Funnel rows carry their own booleans and counts. Counts come back as strings
+// over the JSON_ARRAY wire format, and the engine adds them up.
+function normaliseFunnel(rows) {
+  for (const r of rows) {
+    r.isCalled = asBool(r.isCalled);
+    r.isPlaced = asBool(r.isPlaced);
+    for (const k of ['matchedCount', 'exactMatchedCount', 'calledCount']) r[k] = Number(r[k]) || 0;
+    if (!r.superClusterLane) {
+      r.superClusterLane = `${r.originSuperCluster || 'Unknown'} → ${r.destinationSuperCluster || 'Unknown'}`;
+    }
+    r.region = zone.resolveZone(r);
+    if (!r.createdDate && typeof r.createdAt === 'string') r.createdDate = r.createdAt.slice(0, 10);
+  }
+  return rows;
+}
+
 function windowFor(days) {
   const to = new Date();
   to.setUTCHours(0, 0, 0, 0);
@@ -455,10 +565,19 @@ async function runSync(opts = {}) {
     bidsError = e.message || String(e);
   }
 
+  let invFunnel = { rows: [] };
+  let invFunnelError = null;
+  try {
+    invFunnel = await db.query(invFunnelQuery(window.from, window.to, limit), params, { rowLimit: limit });
+  } catch (e) {
+    invFunnelError = e.message || String(e);
+  }
+
   const dataset = {
     demand: normalise(demand.rows, 'isFulfilled'),
     inventory: normalise(inventory.rows, 'isConverted'),
     bids: normalise(bids.rows, 'isConverted'),
+    invFunnel: normaliseFunnel(invFunnel.rows),
     // Metabase 1190 inventory-match funnel (Exact / Origin share these stages).
     funnelStages: S.getSchema().inventory.funnelStages || [
       'MATCHED', 'CALLED', 'VEHICLE_AVAILABLE', 'PLACED'
@@ -472,7 +591,8 @@ async function runSync(opts = {}) {
   const truncated = {
     demand: dataset.demand.length >= limit,
     inventory: dataset.inventory.length >= limit,
-    bids: dataset.bids.length >= limit
+    bids: dataset.bids.length >= limit,
+    invFunnel: dataset.invFunnel.length >= limit
   };
 
   const meta = await store.writeSnapshot(dataset, {
@@ -482,21 +602,24 @@ async function runSync(opts = {}) {
     rows: {
       demand: dataset.demand.length,
       inventory: dataset.inventory.length,
-      bids: dataset.bids.length
+      bids: dataset.bids.length,
+      invFunnel: dataset.invFunnel.length
     },
     covers: {
       demandFrom: earliest(dataset.demand),
       inventoryFrom: earliest(dataset.inventory),
-      bidsFrom: earliest(dataset.bids)
+      bidsFrom: earliest(dataset.bids),
+      invFunnelFrom: earliest(dataset.invFunnel)
     },
-    truncated: truncated.demand || truncated.inventory || truncated.bids ? truncated : null,
+    truncated: truncated.demand || truncated.inventory || truncated.bids || truncated.invFunnel ? truncated : null,
     inventoryError: inventoryError || undefined,
     bidsError: bidsError || undefined,
+    invFunnelError: invFunnelError || undefined,
     queryMs: Date.now() - startedAt,
-    statements: 1 + (inventoryError ? 0 : 1) + (bidsError ? 0 : 1)
+    statements: 1 + (inventoryError ? 0 : 1) + (bidsError ? 0 : 1) + (invFunnelError ? 0 : 1)
   });
 
   return meta;
 }
 
-module.exports = { runSync, windowFor, bidsQuery, inventoryQuery, DEFAULT_DAYS, MAX_ROWS };
+module.exports = { runSync, windowFor, bidsQuery, inventoryQuery, invFunnelQuery, DEFAULT_DAYS, MAX_ROWS };

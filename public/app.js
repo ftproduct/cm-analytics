@@ -1173,6 +1173,164 @@
     ].join('');
   }
 
+  // ---- Inventory calling funnel -----------------------------------------
+  // Inventory created -> called -> placed, always split AI called vs Manual and
+  // Power lane vs Non power lane (Metabase dashboard 1106). Dated by when the
+  // inventory was created, unlike the Inventory tab, which dates by demand.
+
+  const FUNNEL_LANES = ['Power lane', 'Non power lane', 'Lane not tagged'];
+
+  // One flat row per (slice, channel) so a single table can carry the whole
+  // lane x channel grid and still export to CSV unchanged.
+  function funnelGridRows(total, lanes) {
+    const out = [];
+    const add = (label, slice) => {
+      out.push({ slice: label, channel: 'All', ...slice });
+      for (const c of ['AI called', 'Manual']) out.push({ slice: label, channel: c, ...slice.channels[c] });
+    };
+    add('All inventory', total);
+    for (const k of FUNNEL_LANES) {
+      if (lanes[k] && lanes[k].created > 0) add(k, lanes[k]);
+    }
+    return out;
+  }
+
+  const funnelCols = (firstLabel) => [
+    { key: 'key', label: firstLabel, format: v => escapeHtml(v ?? '—') },
+    { key: 'created', label: 'Created', align: 'right', format: F.int },
+    { key: 'aiCreated', label: 'AI', align: 'right', format: F.int },
+    { key: 'manualCreated', label: 'Manual', align: 'right', format: F.int },
+    { key: 'called', label: 'Called', align: 'right', format: F.int },
+    { key: 'aiCalled', label: 'AI', align: 'right', format: F.int },
+    { key: 'manualCalled', label: 'Manual', align: 'right', format: F.int },
+    { key: 'calledRate', label: 'Called %', align: 'right', format: F.pct },
+    { key: 'placed', label: 'Placed', align: 'right', format: F.int },
+    { key: 'aiPlaced', label: 'AI', align: 'right', format: F.int },
+    { key: 'manualPlaced', label: 'Manual', align: 'right', format: F.int },
+    { key: 'placedRate', label: 'Placed %', align: 'right', format: F.pct }
+  ];
+
+  function flattenFunnelGroup(rows) {
+    return (rows || []).map(r => ({
+      key: r.key,
+      created: r.created, called: r.called, placed: r.placed,
+      calledRate: r.calledRate, placedRate: r.placedRate,
+      aiCreated: r.channels['AI called'].created, manualCreated: r.channels.Manual.created,
+      aiCalled: r.channels['AI called'].called, manualCalled: r.channels.Manual.called,
+      aiPlaced: r.channels['AI called'].placed, manualPlaced: r.channels.Manual.placed
+    }));
+  }
+
+  function renderFunnelTiles(t) {
+    const host = $('#tiles');
+    if (!host) return;
+    if (!t || t.error) { host.innerHTML = `<div class="error-box">${escapeHtml(t?.error || 'Summary unavailable')}</div>`; return; }
+    if (t.unavailable) { host.innerHTML = `<div class="error-box">${escapeHtml(t.unavailable)}</div>`; return; }
+    const c = t.total;
+    const ai = c.channels['AI called'], man = c.channels.Manual;
+    const split = (k) => `<span class="tile-note">AI ${F.int(ai[k])} · Manual ${F.int(man[k])}</span>`;
+    host.innerHTML = [
+      tile('Inventory created', F.int(c.created), split('created')),
+      tile('Called', F.int(c.called), split('called')),
+      tile('Placed', F.int(c.placed), split('placed')),
+      tile('Called % of created', F.pct(c.calledRate),
+        `<span class="tile-note">AI ${F.pct(ai.calledRate)} · Manual ${F.pct(man.calledRate)}</span>`),
+      tile('Placed % of created', F.pct(c.placedRate),
+        `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`),
+      tile('Placed % of called', F.pct(c.placedOfCalledRate),
+        `<span class="tile-note">AI ${F.pct(ai.placedOfCalledRate)} · Manual ${F.pct(man.placedOfCalledRate)}</span>`)
+    ].join('');
+  }
+
+  async function renderInvFunnel() {
+    $('#main').innerHTML = `
+      <div id="funnelNote"></div>
+      <div class="tile-row" id="tiles"><div class="loading">Loading…</div></div>
+      <div class="panel-grid">
+        ${panel('All inventory', 'Inventory created → called → placed. Called = a demand match on this inventory was called, directly or through another demand\'s call. Placed = inventory status PLACED.', { span: 4, body: 'fAll' })}
+        ${panel('AI called', 'Inventory created by AI calling (inventory type live).', { span: 4, body: 'fAi' })}
+        ${panel('Manual', 'Inventory entered by a PSA.', { span: 4, body: 'fManual' })}
+        ${panel('Power lane vs non power lane', 'The same funnel for each lane type, with AI called and Manual under each. Lane type is the inventory\'s own flag, or its matched demands\' when that is blank.', { span: 12, body: 'lanes', actions: csvButton('lanes') })}
+        ${panel('Inventory created over time', 'Inventory created per period, by creation date, with the placed part stacked as success.', { span: 12, body: 'trend', actions: grainToggle(), legend: legend([['Placed', 'var(--series-1)'], ['Not placed', 'var(--series-2)']]) })}
+        ${panel('Origin supercluster', 'Funnel by origin supercluster of the matched demands (the inventory\'s own origin cluster when it has no match).', { span: 12, body: 'origin', actions: csvButton('origin') })}
+        ${panel('PSA', 'Funnel by the user who created the inventory. AI calling shows as its bot mailbox.', { span: 12, body: 'psa', actions: csvButton('psa') })}
+        ${panel('FO', 'Funnel by fleet owner on the inventory.', { span: 12, body: 'fo', actions: csvButton('fo') })}
+        ${panel('Recent inventory', 'Row-level: one line per inventory created, newest first.', { span: 12, body: 'rows', actions: csvButton('rows') })}
+      </div>`;
+    wireGrainToggles();
+
+    const res = await fetchMetrics([
+      { id: 'funnel', entity: 'inventory', kind: 'invFunnel' },
+      { id: 'trend', entity: 'inventory', kind: 'invFunnelTrend', grain: State.grain },
+      { id: 'origin', entity: 'inventory', kind: 'invFunnelGroup', groupBy: 'originSuperCluster', limit: 40 },
+      { id: 'psa', entity: 'inventory', kind: 'invFunnelGroup', groupBy: 'psa', limit: 40 },
+      { id: 'fo', entity: 'inventory', kind: 'invFunnelGroup', groupBy: 'lsp', limit: 40 },
+      { id: 'rows', entity: 'inventory', kind: 'invFunnelRows', limit: 150 }
+    ]);
+    if (!res) return;
+    const R = res.results;
+
+    renderFunnelTiles(R.funnel);
+
+    // Say so when a chip is set that has nothing to attach to on inventory.
+    const ignored = R.funnel?.ignoredFilters || [];
+    if (ignored.length) {
+      const names = ignored.map(k => CHIP_LABEL[k] || k).join(', ');
+      $('#funnelNote').innerHTML = `<p class="panel-note">Not applied on this tab: ${escapeHtml(names)}. These describe a demand, not the inventory.</p>`;
+    }
+
+    fill('fAll', R.funnel, (host, p) => Charts.funnelChart(host, p.stages));
+    fill('fAi', R.funnel, (host, p) => Charts.funnelChart(host, p.channelStages['AI called']));
+    fill('fManual', R.funnel, (host, p) => Charts.funnelChart(host, p.channelStages.Manual));
+
+    const laneCols = [
+      { key: 'slice', label: 'Lane type', format: escapeHtml },
+      { key: 'channel', label: 'Channel', format: escapeHtml },
+      { key: 'created', label: 'Created', align: 'right', format: F.int },
+      { key: 'called', label: 'Called', align: 'right', format: F.int },
+      { key: 'calledRate', label: 'Called %', align: 'right', format: F.pct },
+      { key: 'placed', label: 'Placed', align: 'right', format: F.int },
+      { key: 'placedRate', label: 'Placed % of created', align: 'right', format: F.pct },
+      { key: 'placedOfCalledRate', label: 'Placed % of called', align: 'right', format: F.pct }
+    ];
+    const laneRows = R.funnel && !R.funnel.error && !R.funnel.unavailable
+      ? funnelGridRows(R.funnel.total, R.funnel.lanes) : [];
+    fill('lanes', R.funnel, host => Charts.table(host, laneRows, laneCols, { emptyMessage: 'No inventory created in this window.' }));
+    wireCsv('lanes', laneRows, laneCols, 'inventory-calling-funnel-lane-type.csv');
+
+    fill('trend', R.trend, (host, p) => Charts.stackedBars(host, p.rows, {
+      successLabel: 'Placed', failLabel: 'Not placed', rateLabel: 'Placed rate'
+    }));
+
+    for (const [id, label, file] of [
+      ['origin', 'Origin supercluster', 'inventory-calling-funnel-origin.csv'],
+      ['psa', 'PSA', 'inventory-calling-funnel-psa.csv'],
+      ['fo', 'FO', 'inventory-calling-funnel-fo.csv']
+    ]) {
+      const cols = funnelCols(label);
+      const rows = flattenFunnelGroup(R[id]?.rows);
+      fill(id, R[id], host => Charts.table(host, rows, cols, { emptyMessage: 'No inventory created in this window.' }));
+      wireCsv(id, rows, cols, file);
+    }
+
+    const rowCols = [
+      { key: 'id', label: 'Inventory', format: v => escapeHtml(v ?? '—') },
+      { key: 'createdAt', label: 'Created', format: v => escapeHtml(String(v || '').replace('T', ' ').slice(0, 16)) },
+      { key: 'callSource', label: 'Channel' },
+      { key: 'lsp', label: 'FO' },
+      { key: 'psa', label: 'PSA' },
+      { key: 'laneType', label: 'Lane type' },
+      { key: 'originSuperCluster', label: 'Origin' },
+      { key: 'destinationSuperCluster', label: 'Destination' },
+      { key: 'vehicleType', label: 'Vehicle' },
+      { key: 'matchedCount', label: 'Matches', align: 'right', format: F.int },
+      { key: 'calledCount', label: 'Called', align: 'right', format: F.int },
+      { key: 'stage', label: 'Stage' }
+    ].map(c => c.format ? c : { ...c, format: v => (v == null || v === '' ? '—' : escapeHtml(String(v))) });
+    fill('rows', R.rows, (host, p) => Charts.table(host, p.rows || [], rowCols, { emptyMessage: 'No inventory created in this window.' }));
+    wireCsv('rows', R.rows?.rows || [], rowCols, 'inventory-calling-funnel-rows.csv');
+  }
+
   // ---- FO App bids ------------------------------------------------------
 
   async function renderBids() {
@@ -2045,6 +2203,7 @@
     overview: renderOverview,
     demand: renderDemand,
     inventory: renderInventory,
+    invfunnel: renderInvFunnel,
     bids: renderBids,
     leaderboard: renderLeaderboard,
     matching: renderMatching,

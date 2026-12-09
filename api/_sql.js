@@ -730,6 +730,10 @@ async function runSpec(spec) {
     case 'invMatchGroup':
     case 'invMatchDemandRows':
     case 'invCallDetail':
+    case 'invFunnel':
+    case 'invFunnelGroup':
+    case 'invFunnelTrend':
+    case 'invFunnelRows':
     case 'supercluster':
       throw new Error(
         `Metric "${spec.kind}" needs a synced snapshot (Metabase 1190 inventory matches, FO App bids). Press Sync.`
