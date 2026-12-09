@@ -1186,8 +1186,13 @@
   function funnelGridRows(total, lanes) {
     const out = [];
     const add = (label, slice) => {
-      out.push({ slice: label, channel: 'All', ...slice });
-      for (const c of ['AI called', 'Manual']) out.push({ slice: label, channel: c, ...slice.channels[c] });
+      // All row: every inventory created / calls. AI row: only the inventory the
+      // calls created / calls. Manual has no calls, so no rate.
+      out.push({ slice: label, channel: 'All', ...slice, callToInventoryRate: slice.createdPerCallRate });
+      for (const c of ['AI called', 'Manual']) {
+        const ch = slice.channels[c];
+        out.push({ slice: label, channel: c, ...ch, callToInventoryRate: c === 'AI called' ? ch.callToInventoryRate : null });
+      }
     };
     add('All inventory', total);
     for (const k of FUNNEL_LANES) {
@@ -1203,7 +1208,7 @@
     { key: 'created', label: 'Created', align: 'right', format: F.int },
     { key: 'aiCreated', label: 'AI', align: 'right', format: F.int },
     { key: 'manualCreated', label: 'Manual', align: 'right', format: F.int },
-    { key: 'callToInventoryRate', label: 'Call → inventory %', align: 'right', format: F.pct },
+    { key: 'callToInventoryRate', label: 'AI call → inventory %', align: 'right', format: F.pct },
     { key: 'placed', label: 'Placed', align: 'right', format: F.int },
     { key: 'aiPlaced', label: 'AI', align: 'right', format: F.int },
     { key: 'manualPlaced', label: 'Manual', align: 'right', format: F.int },
@@ -1235,9 +1240,9 @@
       tile('Placed', F.int(c.placed),
         `<span class="tile-note">AI ${F.int(ai.placed)} · Manual ${F.int(man.placed)}</span>`),
       tile('Pick rate', F.pct(c.pickRate),
-        `<span class="tile-note">Meaningful ${F.pct(c.meaningfulRate)} of calls</span>`),
-      tile('Call → inventory', F.pct(c.callToInventoryRate),
-        `<span class="tile-note">${F.int(ai.created)} inventories from ${F.int(c.called)} calls</span>`),
+        `<span class="tile-note">Meaningful answer ${F.pct(c.meaningfulRate)} of connected calls</span>`),
+      tile('Call → inventory', F.pct(c.createdPerCallRate),
+        `<span class="tile-note">${F.int(c.created)} created ÷ ${F.int(c.called)} calls<br>AI ${F.int(ai.created)} (${F.pct(ai.callToInventoryRate)}) · Manual ${F.int(man.created)}</span>`),
       tile('Placed % of created', F.pct(c.placedRate),
         `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`)
     ].join('');
@@ -1249,7 +1254,11 @@
   function funnelNotes(t) {
     if (!t || t.error || t.unavailable) return '';
     const notes = [];
-    if (t.callsMissing) {
+    if (t.callsError) {
+      notes.push(`The AI-calling query failed on the last sync, so Called is not zero, it is missing: ${escapeHtml(t.callsError)}`);
+    } else if (t.inventoryError) {
+      notes.push(`The inventory query failed on the last sync, so Created and Placed for Manual are missing: ${escapeHtml(t.inventoryError)}`);
+    } else if (t.callsMissing) {
       notes.push('This snapshot has no AI-calling data, so Called is empty. Press Sync.');
     } else if (t.callsThrough && State.filters.to && State.filters.to > t.callsThrough) {
       notes.push(`AI-calling data in Databricks ends on ${escapeHtml(t.callsThrough)}. Calls after that date are not in the table yet, so Called and the AI numbers are short for the later part of this range.`);
@@ -1261,6 +1270,12 @@
       notes.push(`${escapeHtml(t.linkedOnlyFilters.map(k => CHIP_LABEL[k] || k).join(', '))} can only be read for calls that created inventory, so the Called count excludes the rest.`);
     }
     const r = t.reconcile;
+    if (r && r.callsWithInventoryId > 0) {
+      notes.push(`Call → inventory link: ${F.int(r.callsWithInventoryId)} inventory ids on calls, ${F.int(r.foundInInventory)} found in the inventory table. AI placed is read from those inventory rows, so ids that are not found count as created but cannot show as placed.`);
+    }
+    if (r && r.aiInventoryRows !== r.callsWithInventoryId) {
+      notes.push(`AI inventory: ${F.int(r.callsWithInventoryId)} inventories are named by calls in this range, while the inventory table has ${F.int(r.aiInventoryRows)} created by AI calling in the same range. Created (AI) counts the ones named by calls; the two differ when calls and inventory fall on different days or an AI inventory is not linked to a call.`);
+    }
     if (r && r.callsWithInventoryId > 0 && r.foundInInventory < r.callsWithInventoryId) {
       notes.push(`${F.int(r.callsWithInventoryId - r.foundInInventory)} of ${F.int(r.callsWithInventoryId)} inventory ids on calls were not found in the inventory table, so they count as created but cannot be tagged or checked for placement.`);
     }
@@ -1307,7 +1322,7 @@
       { key: 'channel', label: 'Channel', format: escapeHtml },
       { key: 'called', label: 'Called', align: 'right', format: dash },
       { key: 'created', label: 'Created', align: 'right', format: F.int },
-      { key: 'callToInventoryRate', label: 'Call → inventory %', align: 'right', format: F.pct },
+      { key: 'callToInventoryRate', label: 'AI call → inventory %', align: 'right', format: F.pct },
       { key: 'placed', label: 'Placed', align: 'right', format: F.int },
       { key: 'placedRate', label: 'Placed % of created', align: 'right', format: F.pct }
     ];

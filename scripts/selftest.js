@@ -455,10 +455,10 @@ console.log('\ninventory calling funnel');
       { id: '2', createdDate: '2026-11-01', createdAt: '2026-11-01T11:00', callSource: 'AI called', isPlaced: false }
     ];
     const calls = [
-      { id: 'a', createdDate: '2026-11-01', inventoryId: '1', isPicked: true, isMeaningful: true },
-      { id: 'b', createdDate: '2026-11-01', inventoryId: '1', isPicked: true, isMeaningful: false },
-      { id: 'c', createdDate: '2026-11-01', inventoryId: '2', isPicked: true, isMeaningful: true },
-      { id: 'd', createdDate: '2026-11-01', inventoryId: null, isPicked: false, isMeaningful: false }
+      { id: 'a', createdDate: '2026-11-01', inventoryId: '1', isConnected: true, isPicked: true, isMeaningful: true },
+      { id: 'b', createdDate: '2026-11-01', inventoryId: '1', isConnected: true, isPicked: true, isMeaningful: false },
+      { id: 'c', createdDate: '2026-11-01', inventoryId: '2', isConnected: true, isPicked: true, isMeaningful: true },
+      { id: 'd', createdDate: '2026-11-01', inventoryId: null, isConnected: true, isPicked: false, isMeaningful: false }
     ];
     const t = run('invFunnel', {}, f, { invFunnel: rows, outreach: calls });
     assert.strictEqual(t.total.called, 4);
@@ -466,6 +466,17 @@ console.log('\ninventory calling funnel');
     assert.strictEqual(t.total.placed, 1);
     assert.strictEqual(t.total.callToInventoryRate, 50);
     assert.strictEqual(t.total.picked, 3);
+    // Metabase card: pick_rate_pct counts any recorded duration (4 of 4), not calls_picked (3).
+    assert.strictEqual(t.total.pickRate, 100);
+    assert.strictEqual(t.total.meaningfulRate, 50, 'meaningful_answer_rate_pct = meaningful / connected');
+    assert.strictEqual(t.total.meaningfulToInventoryRate, 100, 'meaningful_call_to_inventory_pct = inventory created / meaningful');
+  });
+
+  check('the All row reads all inventory created per call; AI reads only what the calls created', () => {
+    const t = run('invFunnel');
+    assert.strictEqual(t.total.createdPerCallRate, Math.round((t.total.created / t.total.called) * 1000) / 10);
+    assert.strictEqual(t.total.channels['AI called'].callToInventoryRate, Math.round((t.total.channels['AI called'].created / t.total.called) * 1000) / 10);
+    assert.ok(t.total.createdPerCallRate > t.total.channels['AI called'].callToInventoryRate, 'PSA-entered inventory is in the All numerator');
   });
 
   check('power / non power / untagged lanes add up to the total at every stage', () => {
@@ -511,6 +522,13 @@ console.log('\ninventory calling funnel');
     assert.strictEqual(noCalls.callsMissing, true, 'missing call data must be flagged, not shown as zero calls');
   });
 
+  check('a failed call query is reported with its error, never shown as zero calls', () => {
+    const t = run('invFunnel', {}, f, { ...dataset, outreach: null, outreachError: 'PERMISSION_DENIED: no SELECT on table' });
+    assert.strictEqual(t.callsMissing, true);
+    assert.match(t.callsError, /PERMISSION_DENIED/);
+    assert.ok(t.total.created > 0, 'inventory must still render when only the calls failed');
+  });
+
   check('the response says where the call data ends', () => {
     const t = run('invFunnel', {}, f, { ...dataset, outreachLatest: '2026-10-29' });
     assert.strictEqual(t.callsThrough, '2026-10-29');
@@ -542,7 +560,7 @@ console.log('\ninventory calling funnel');
     for (const path of ['inventory_api_response.value', 'inventory_api_response_primary.value', 'inventory_api_response_secondary.value']) {
       assert.ok(sql.includes(path), `missing ${path}`);
     }
-    assert.ok(/call_duration > 1/.test(sql) && /call_duration >= 10/.test(sql), 'pick-up and meaningful thresholds');
+    assert.ok(/call_duration > 1/.test(sql) && /call_duration >= 10/.test(sql) && /call_duration >= 0/.test(sql), 'picked, meaningful and connected thresholds');
     assert.ok(/to_date\(oa\.created_at\) >= to_date\(:p0\)/.test(sql), 'dated by the call');
   });
 

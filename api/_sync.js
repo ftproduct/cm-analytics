@@ -344,7 +344,9 @@ LIMIT ${limit}`;
 // own created_at, as the dashboard is.
 //
 //   Called          = a call attempt (marketplace source only).
-//   Picked          = call_duration > 1 second.
+//   Connected       = call_duration >= 0 (any recorded duration): the dashboard's
+//                     pick_rate_pct and meaningful_answer_rate_pct denominator.
+//   Picked          = call_duration > 1 second (calls_picked).
 //   Meaningful      = call_duration >= 10s and the FO actually responded.
 //   inventoryId     = the inventory the call created, when it created one; the
 //                     engine joins it to the inventory rows by id.
@@ -382,6 +384,7 @@ function outreachQuery(from, to, limit) {
     ${meta('$.inventory_api_response_primary.value')},
     ${meta('$.inventory_api_response_secondary.value')}
   ) AS inventoryId,
+  coalesce(oa.call_duration >= 0, false) AS isConnected,
   coalesce(oa.call_duration > 1, false) AS isPicked,
   coalesce(oa.call_duration >= 10 AND oa.classification NOT IN ${noResponse}, false) AS isMeaningful
 FROM (
@@ -589,6 +592,7 @@ function normaliseFunnel(rows) {
 
 function normaliseOutreach(rows) {
   for (const r of rows) {
+    r.isConnected = asBool(r.isConnected);
     r.isPicked = asBool(r.isPicked);
     r.isMeaningful = asBool(r.isMeaningful);
     if (r.inventoryId != null) r.inventoryId = String(r.inventoryId).trim() || null;
@@ -661,8 +665,12 @@ async function runSync(opts = {}) {
     demand: normalise(demand.rows, 'isFulfilled'),
     inventory: normalise(inventory.rows, 'isConverted'),
     bids: normalise(bids.rows, 'isConverted'),
-    invFunnel: normaliseFunnel(invFunnel.rows),
-    outreach: normaliseOutreach(outreach.rows),
+    // A failed query is null, not an empty list: the engine reads an empty list
+    // as "no calls", which is a finding, and null as "this did not load".
+    invFunnel: invFunnelError ? null : normaliseFunnel(invFunnel.rows),
+    invFunnelError: invFunnelError || undefined,
+    outreach: outreachError ? null : normaliseOutreach(outreach.rows),
+    outreachError: outreachError || undefined,
     outreachLatest,
     // Metabase 1190 inventory-match funnel (Exact / Origin share these stages).
     funnelStages: S.getSchema().inventory.funnelStages || [
@@ -678,8 +686,8 @@ async function runSync(opts = {}) {
     demand: dataset.demand.length >= limit,
     inventory: dataset.inventory.length >= limit,
     bids: dataset.bids.length >= limit,
-    invFunnel: dataset.invFunnel.length >= limit,
-    outreach: dataset.outreach.length >= limit
+    invFunnel: (dataset.invFunnel || []).length >= limit,
+    outreach: (dataset.outreach || []).length >= limit
   };
 
   const meta = await store.writeSnapshot(dataset, {
@@ -690,15 +698,15 @@ async function runSync(opts = {}) {
       demand: dataset.demand.length,
       inventory: dataset.inventory.length,
       bids: dataset.bids.length,
-      invFunnel: dataset.invFunnel.length,
-      outreach: dataset.outreach.length
+      invFunnel: (dataset.invFunnel || []).length,
+      outreach: (dataset.outreach || []).length
     },
     covers: {
       demandFrom: earliest(dataset.demand),
       inventoryFrom: earliest(dataset.inventory),
       bidsFrom: earliest(dataset.bids),
-      invFunnelFrom: earliest(dataset.invFunnel),
-      outreachFrom: earliest(dataset.outreach)
+      invFunnelFrom: earliest(dataset.invFunnel || []),
+      outreachFrom: earliest(dataset.outreach || [])
     },
     truncated: truncated.demand || truncated.inventory || truncated.bids || truncated.invFunnel || truncated.outreach ? truncated : null,
     inventoryError: inventoryError || undefined,
