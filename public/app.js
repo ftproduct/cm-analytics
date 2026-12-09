@@ -1241,8 +1241,8 @@
         `<span class="tile-note">AI ${F.int(ai.placed)} · Manual ${F.int(man.placed)}</span>`),
       tile('Pick rate', F.pct(c.pickRate),
         `<span class="tile-note">Meaningful answer ${F.pct(c.meaningfulRate)} of connected calls</span>`),
-      tile('AI call → inventory', F.pct(ai.callToInventoryRate),
-        `<span class="tile-note">${F.int(ai.created)} AI inventories from ${F.int(c.called)} calls (not the ${F.int(c.created)} created, which also has ${F.int(man.created)} PSA-entered) · ${F.pct(c.meaningfulToInventoryRate)} of meaningful</span>`),
+      tile('Call → inventory', F.pct(c.createdPerCallRate),
+        `<span class="tile-note">${F.int(c.created)} created ÷ ${F.int(c.called)} calls<br>AI ${F.int(ai.created)} (${F.pct(ai.callToInventoryRate)}) · Manual ${F.int(man.created)}</span>`),
       tile('Placed % of created', F.pct(c.placedRate),
         `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`)
     ].join('');
