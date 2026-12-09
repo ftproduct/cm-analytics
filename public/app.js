@@ -1237,7 +1237,7 @@
       tile('Pick rate', F.pct(c.pickRate),
         `<span class="tile-note">Meaningful answer ${F.pct(c.meaningfulRate)} of connected calls</span>`),
       tile('Call → inventory', F.pct(c.callToInventoryRate),
-        `<span class="tile-note">${F.int(ai.created)} from ${F.int(c.called)} calls · ${F.pct(c.meaningfulToInventoryRate)} of meaningful</span>`),
+        `<span class="tile-note">${F.int(ai.created)} AI inventories from ${F.int(c.called)} calls (not the ${F.int(c.created)} created, which also has ${F.int(man.created)} PSA-entered) · ${F.pct(c.meaningfulToInventoryRate)} of meaningful</span>`),
       tile('Placed % of created', F.pct(c.placedRate),
         `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`)
     ].join('');
@@ -1265,6 +1265,9 @@
       notes.push(`${escapeHtml(t.linkedOnlyFilters.map(k => CHIP_LABEL[k] || k).join(', '))} can only be read for calls that created inventory, so the Called count excludes the rest.`);
     }
     const r = t.reconcile;
+    if (r && r.aiInventoryRows !== r.callsWithInventoryId) {
+      notes.push(`AI inventory: ${F.int(r.callsWithInventoryId)} inventories are named by calls in this range, while the inventory table has ${F.int(r.aiInventoryRows)} created by AI calling in the same range. Created (AI) counts the ones named by calls; the two differ when calls and inventory fall on different days or an AI inventory is not linked to a call.`);
+    }
     if (r && r.callsWithInventoryId > 0 && r.foundInInventory < r.callsWithInventoryId) {
       notes.push(`${F.int(r.callsWithInventoryId - r.foundInInventory)} of ${F.int(r.callsWithInventoryId)} inventory ids on calls were not found in the inventory table, so they count as created but cannot be tagged or checked for placement.`);
     }
