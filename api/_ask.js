@@ -47,6 +47,10 @@ const KIND_NOTES = {
   invMatchGroup: 'inventory match rates broken down by one dimension (needs groupBy)',
   invMatchDemandRows: 'individual demands with their inventory matches',
   invCallDetail: 'split of call answers and call notes on called inventory matches, with how many reached vehicle available',
+  invFunnel: 'inventory calling funnel: AI calls, inventory created and placed, split AI called vs Manual and Power lane vs Non power lane',
+  invFunnelGroup: 'the calling funnel (called, created, placed, AI called vs Manual) broken down by one dimension (needs groupBy)',
+  invFunnelTrend: 'calls, inventory created and placed over time (needs grain: day|week|month)',
+  invFunnelRows: 'individual inventories with their channel, lane type, calls and stage',
   supercluster: 'origin-supercluster leaderboards: bot demands actioned by a PSA, matched demands called, bids called, best/worst call time for bids'
 };
 

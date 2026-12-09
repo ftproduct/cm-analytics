@@ -292,6 +292,43 @@ non-conversion reason breakdown, per-PSA and per-LSP conversion — and **respon
 time versus conversion**, which in practice is the single clearest controllable
 lever on the supply side.
 
+### Calling funnel
+**Called → Inventory created → Placed**, always split **AI called vs Manual** and
+**Power lane vs Non power lane** (Metabase dashboard 1106), with breakdowns by
+origin, PSA and FO and a trend. The usual filters apply (dates, supercluster,
+supercluster lane, power lane, called by, PSA, FO, vehicle). Bot / manual,
+shipper, material and match type describe a demand, so the tab says when one is
+set and leaves it out.
+
+- **Called** — AI calling attempts: `ftverse.inventory_sourcing_outreach_attempts`
+  (the Databricks copy of Postgres `outreach_attempts`), `source_origin =
+  'marketplace'`, one row per call id, dated by the call. *Picked* is
+  `call_duration > 1`; *meaningful* is `call_duration >= 10` with a real
+  response — the same rules as the dashboard.
+- **Created** — AI: the distinct inventory ids on those calls
+  (`meta_data.inventory_api_response`, `_primary`, `_secondary`). Manual:
+  `phase2poc_trip_location_mapping_static` rows with `entry_type = 'INVENTORY'`
+  that are not AI, dated by creation.
+- **Placed** — TLMS `status = 'PLACED'` for those inventories.
+- **AI vs Manual** — TLMS `inventory_type` in `inventory.aiInventoryTypes`
+  (default `["live"]`) is AI; the rest is Manual.
+- **Manual has no Called stage.** Only the AI agent's calls are recorded, so
+  Manual starts at Created.
+- **Power lane** — the inventory's own `is_liquid_lane`, falling back to its
+  matched demands'. A call carries only origin, destination and vehicle, so lane
+  type, supercluster, PSA and FO are read from the inventory the call created;
+  calls that created none show as *Lane not tagged* / *Unknown*, and the tab
+  says when a chip can only reach linked calls.
+
+**Freshness.** The Databricks outreach table is loaded by a pipeline, not live.
+The last load ended on 2026-10-29, so a date range past that shows no calls for
+the later days; the tab and the Setup warnings say where the call data ends.
+The call → inventory link is checked on every view: inventory ids on calls that
+are not in the inventory table are counted and reported.
+
+A snapshot taken before this tab existed has none of this data; the tab says so
+and asks for a Sync instead of showing zeros.
+
 ### Demand ↔ supply
 The tab worth having. For every lane it pairs unfilled demand against unbooked
 trucks *in the same window* and reports the **matchable** count: trips that

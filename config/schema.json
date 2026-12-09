@@ -104,6 +104,9 @@
     ],
     "aiCallSources": [
       "agent"
+    ],
+    "aiInventoryTypes": [
+      "live"
     ]
   }
 }

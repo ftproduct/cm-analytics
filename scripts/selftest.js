@@ -421,6 +421,137 @@ check('every list that has to know about demandSource does', () => {
 // Manual vs AI-called inventory. The column is optional, so the interesting
 // cases are the two ends: the classifier itself, and what happens while nobody
 // has mapped it.
+console.log('\ninventory calling funnel');
+{
+  const dataset = demo.build();
+  const f = { from: '2026-06-01', to: '2026-12-31', outcome: 'all' };
+  const run = (kind, extra = {}, flt = f, data = dataset) => engine.runSpec({ kind, entity: 'inventory', filters: flt, ...extra }, data);
+
+  check('the funnel runs Called -> Inventory created -> Placed', () => {
+    const t = run('invFunnel');
+    assert.deepStrictEqual(t.stages.map(s => s.stage), ['Called', 'Inventory created', 'Placed']);
+    assert.ok(t.total.called > 0 && t.total.created > 0);
+    assert.ok(t.total.placed <= t.total.created);
+  });
+
+  check('only AI calls are recorded: Manual has no Called stage and starts at Created', () => {
+    const t = run('invFunnel');
+    assert.deepStrictEqual(t.channelStages.Manual.map(s => s.stage), ['Inventory created', 'Placed']);
+    assert.strictEqual(t.total.channels.Manual.called, null);
+    assert.deepStrictEqual(t.channelStages['AI called'].map(s => s.stage), ['Called', 'Inventory created', 'Placed']);
+  });
+
+  check('AI + Manual add up to the total for created and placed; Called is the AI calls', () => {
+    const { total } = run('invFunnel');
+    const ai = total.channels['AI called'], man = total.channels.Manual;
+    for (const k of ['created', 'placed']) assert.strictEqual(ai[k] + man[k], total[k], `${k}: AI + Manual != total`);
+    assert.strictEqual(total.called, ai.called);
+    assert.ok(ai.meaningful <= ai.picked && ai.picked <= ai.called);
+  });
+
+  check('AI created is the distinct inventory ids on the calls, however many calls name one', () => {
+    const rows = [
+      { id: '1', createdDate: '2026-11-01', createdAt: '2026-11-01T10:00', callSource: 'AI called', isPlaced: true },
+      { id: '2', createdDate: '2026-11-01', createdAt: '2026-11-01T11:00', callSource: 'AI called', isPlaced: false }
+    ];
+    const calls = [
+      { id: 'a', createdDate: '2026-11-01', inventoryId: '1', isPicked: true, isMeaningful: true },
+      { id: 'b', createdDate: '2026-11-01', inventoryId: '1', isPicked: true, isMeaningful: false },
+      { id: 'c', createdDate: '2026-11-01', inventoryId: '2', isPicked: true, isMeaningful: true },
+      { id: 'd', createdDate: '2026-11-01', inventoryId: null, isPicked: false, isMeaningful: false }
+    ];
+    const t = run('invFunnel', {}, f, { invFunnel: rows, outreach: calls });
+    assert.strictEqual(t.total.called, 4);
+    assert.strictEqual(t.total.created, 2, 'two calls on inventory 1 are one inventory');
+    assert.strictEqual(t.total.placed, 1);
+    assert.strictEqual(t.total.callToInventoryRate, 50);
+    assert.strictEqual(t.total.picked, 3);
+  });
+
+  check('power / non power / untagged lanes add up to the total at every stage', () => {
+    const t = run('invFunnel');
+    const sum = k => Object.values(t.lanes).reduce((n, l) => n + l[k], 0);
+    for (const k of ['called', 'created', 'placed']) assert.strictEqual(sum(k), t.total[k], `${k} across lanes`);
+    assert.ok(t.lanes['Power lane'].created > 0 && t.lanes['Non power lane'].created > 0);
+  });
+
+  check('a breakdown carries the funnel and sums back to the total', () => {
+    const g = run('invFunnelGroup', { groupBy: 'origin', limit: 0 });
+    const t = run('invFunnel');
+    for (const k of ['called', 'created', 'placed']) {
+      assert.strictEqual(g.rows.reduce((n, r) => n + r[k], 0), t.total[k], k);
+    }
+    assert.throws(() => run('invFunnelGroup', { groupBy: 'matchType' }), /Cannot break the calling funnel down/);
+  });
+
+  check('the trend totals to created and called', () => {
+    const tr = run('invFunnelTrend', { grain: 'week' });
+    const t = run('invFunnel');
+    assert.strictEqual(tr.rows.reduce((n, r) => n + r.total, 0), t.total.created);
+    assert.strictEqual(tr.rows.reduce((n, r) => n + r.called, 0), t.total.called);
+    for (const r of tr.rows) assert.strictEqual(r.total, r.success + r.failed);
+  });
+
+  check('filters narrow the funnel; demand-only chips are reported, linked-only chips are flagged', () => {
+    const all = run('invFunnel').total.created;
+    const power = run('invFunnel', {}, { ...f, laneType: ['Power lane'] });
+    assert.ok(power.total.created > 0 && power.total.created < all);
+    assert.deepStrictEqual(power.linkedOnlyFilters, ['laneType']);
+    const bot = run('invFunnel', {}, { ...f, demandSource: ['Bot'] });
+    assert.strictEqual(bot.total.created, all, 'a demand-source chip must not empty an inventory tab');
+    assert.deepStrictEqual(bot.ignoredFilters, ['demandSource']);
+    const man = run('invFunnel', {}, { ...f, callSource: ['Manual'] });
+    assert.strictEqual(man.total.called, 0, 'only AI makes calls');
+  });
+
+  check('a snapshot from before the funnel existed says Sync, not zero', () => {
+    const r = run('invFunnel', {}, f, { ...dataset, invFunnel: undefined, outreach: undefined });
+    assert.ok(r.unavailable && /Sync/.test(r.unavailable));
+    const noCalls = run('invFunnel', {}, f, { ...dataset, outreach: undefined });
+    assert.strictEqual(noCalls.callsMissing, true, 'missing call data must be flagged, not shown as zero calls');
+  });
+
+  check('the response says where the call data ends', () => {
+    const t = run('invFunnel', {}, f, { ...dataset, outreachLatest: '2026-10-29' });
+    assert.strictEqual(t.callsThrough, '2026-10-29');
+  });
+
+  check('the filter chips can reach inventory that never matched a demand', () => {
+    const extra = { ...dataset, invFunnel: [...dataset.invFunnel, {
+      id: 'X', createdDate: '2026-11-01', createdAt: '2026-11-01T10:00:00Z', psa: 'only.here@example.com',
+      callSource: 'Manual', isCalled: false, isPlaced: false, matchedCount: 0, calledCount: 0 }] };
+    const opts = engine.filterOptions(f, extra);
+    assert.ok(opts.psa.some(o => o.value === 'only.here@example.com'));
+  });
+
+  check('the inventory sync query is one row per inventory, driven by TLMS, dated by creation', () => {
+    const sql = require('../api/_sync').invFunnelQuery('2026-11-01', '2026-11-12', 5).replace(/\s+/g, ' ');
+    assert.ok(/upper\(trim\(coalesce\(entry_type, ''\)\)\) = 'INVENTORY'/.test(sql), 'must read inventory entries, not bids');
+    assert.ok(/PARTITION BY id/.test(sql), 'CDC history must collapse to one row per id');
+    assert.ok(/to_date\(t\.created_at\) >= to_date\(:p0\)/.test(sql), 'must window on inventory creation');
+    assert.ok(/GROUP BY ds\.inventory_id/.test(sql), 'matches must be rolled up before the join, or counts fan out');
+    assert.ok(/= 'PLACED' AS isPlaced/.test(sql), 'placed is the TLMS status');
+    assert.ok(/IN \('live'\)\s+THEN 'AI called' ELSE 'Manual'/.test(sql), 'AI vs manual comes from the configured inventory types');
+  });
+
+  check('the calls sync query reads marketplace calls once each and reads the inventory id off the call', () => {
+    const sql = require('../api/_sync').outreachQuery('2026-11-01', '2026-11-12', 5).replace(/\s+/g, ' ');
+    assert.ok(/inventory_sourcing_outreach_attempts/.test(sql));
+    assert.ok(/get_json_object\(oa\.meta_data, '\$\.source_origin'\) = 'marketplace'/.test(sql), 'training and untagged calls are not marketplace calls');
+    assert.ok(/PARTITION BY id/.test(sql) && /NOT IN \('D', 'DELETE'\)/.test(sql), 'CDC history and deletes');
+    for (const path of ['inventory_api_response.value', 'inventory_api_response_primary.value', 'inventory_api_response_secondary.value']) {
+      assert.ok(sql.includes(path), `missing ${path}`);
+    }
+    assert.ok(/call_duration > 1/.test(sql) && /call_duration >= 10/.test(sql), 'pick-up and meaningful thresholds');
+    assert.ok(/to_date\(oa\.created_at\) >= to_date\(:p0\)/.test(sql), 'dated by the call');
+  });
+
+  check('the funnel kinds are allowed by the API gate', () => {
+    const specs = require('../api/_specs.js');
+    for (const k of ['invFunnel', 'invFunnelGroup', 'invFunnelTrend', 'invFunnelRows']) assert.ok(specs.KINDS.has(k), k);
+  });
+}
+
 console.log('\ninventory call source (AI vs manual)');
 const sumOf = rows => rows.reduce((s, r) => s + r.total, 0);
 const callSplit = engine.runSpec({ entity: 'inventory', kind: 'group', groupBy: 'callSource', limit: 0, filters });

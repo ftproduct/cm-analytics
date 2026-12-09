@@ -15,7 +15,8 @@
 const KINDS = new Set([
   'summary', 'group', 'timeseries', 'reasons', 'funnel', 'aging', 'heatmap',
   'movers', 'leakage', 'imbalance', 'officeHours', 'rows',
-  'invMatch', 'invMatchGroup', 'invMatchDemandRows', 'invCallDetail', 'supercluster'
+  'invMatch', 'invMatchGroup', 'invMatchDemandRows', 'invCallDetail', 'supercluster',
+  'invFunnel', 'invFunnelGroup', 'invFunnelTrend', 'invFunnelRows'
 ]);
 
 const GRAINS = new Set(['day', 'week', 'month']);

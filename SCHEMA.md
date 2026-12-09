@@ -156,6 +156,15 @@ deploy:
 Empty the list and the split stays unavailable and the gap is listed on the
 **Setup** tab, rather than a chart reporting every row as manual.
 
+The **Calling funnel** tab splits inventory created by TLMS `inventory_type`
+instead, because it works on the inventory itself rather than on demand matches:
+
+```jsonc
+"aiInventoryTypes": ["live"]
+```
+
+Values on that list read **AI called**, everything else **Manual**.
+
 One detail worth knowing: within a session, **any** row naming the agent makes
 that inventory agent-created, so the flag folds with `max()`. Folding the raw
 string with `min()` instead would let a single blank row hide the agent and
