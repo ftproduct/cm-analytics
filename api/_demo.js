@@ -402,7 +402,7 @@ function build() {
     outreach.push({
       id: String(++callSeq), createdAt: callAt(row), createdDate: row.createdDate,
       originCity: row.originCity, destinationCity: row.destinationCity, vehicleType: row.vehicleType,
-      inventoryId: row.id, isPicked: true, isMeaningful: true
+      inventoryId: row.id, isConnected: true, isPicked: true, isMeaningful: true
     });
     const extra = 2 + Math.floor(cr() * 4);
     for (let i = 0; i < extra; i++) {
@@ -414,7 +414,7 @@ function build() {
       outreach.push({
         id: String(++callSeq), createdAt: callAt(row), createdDate: row.createdDate,
         originCity: o.city, destinationCity: dst.city, vehicleType: pick(VEHICLES, cr).name,
-        inventoryId: null, isPicked: picked, isMeaningful: picked && cr() < 0.55
+        inventoryId: null, isConnected: picked || cr() < 0.1, isPicked: picked, isMeaningful: picked && cr() < 0.55
       });
     }
   }

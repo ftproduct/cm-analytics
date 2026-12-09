@@ -1235,9 +1235,9 @@
       tile('Placed', F.int(c.placed),
         `<span class="tile-note">AI ${F.int(ai.placed)} · Manual ${F.int(man.placed)}</span>`),
       tile('Pick rate', F.pct(c.pickRate),
-        `<span class="tile-note">Meaningful ${F.pct(c.meaningfulRate)} of calls</span>`),
+        `<span class="tile-note">Meaningful answer ${F.pct(c.meaningfulRate)} of connected calls</span>`),
       tile('Call → inventory', F.pct(c.callToInventoryRate),
-        `<span class="tile-note">${F.int(ai.created)} inventories from ${F.int(c.called)} calls</span>`),
+        `<span class="tile-note">${F.int(ai.created)} from ${F.int(c.called)} calls · ${F.pct(c.meaningfulToInventoryRate)} of meaningful</span>`),
       tile('Placed % of created', F.pct(c.placedRate),
         `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`)
     ].join('');

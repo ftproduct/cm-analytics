@@ -304,7 +304,10 @@ set and leaves it out.
   (the Databricks copy of Postgres `outreach_attempts`), `source_origin =
   'marketplace'`, one row per call id, dated by the call. *Picked* is
   `call_duration > 1`; *meaningful* is `call_duration >= 10` with a real
-  response — the same rules as the dashboard.
+  response. *Pick rate* and the *meaningful answer rate* use calls with any
+  recorded duration (`call_duration >= 0`) as the denominator, exactly as the
+  card's `pick_rate_pct` and `meaningful_answer_rate_pct` do, so the pick rate
+  is not simply picked ÷ calls.
 - **Created** — AI: the distinct inventory ids on those calls
   (`meta_data.inventory_api_response`, `_primary`, `_secondary`). Manual:
   `phase2poc_trip_location_mapping_static` rows with `entry_type = 'INVENTORY'`

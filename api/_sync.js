@@ -344,7 +344,9 @@ LIMIT ${limit}`;
 // own created_at, as the dashboard is.
 //
 //   Called          = a call attempt (marketplace source only).
-//   Picked          = call_duration > 1 second.
+//   Connected       = call_duration >= 0 (any recorded duration): the dashboard's
+//                     pick_rate_pct and meaningful_answer_rate_pct denominator.
+//   Picked          = call_duration > 1 second (calls_picked).
 //   Meaningful      = call_duration >= 10s and the FO actually responded.
 //   inventoryId     = the inventory the call created, when it created one; the
 //                     engine joins it to the inventory rows by id.
@@ -382,6 +384,7 @@ function outreachQuery(from, to, limit) {
     ${meta('$.inventory_api_response_primary.value')},
     ${meta('$.inventory_api_response_secondary.value')}
   ) AS inventoryId,
+  coalesce(oa.call_duration >= 0, false) AS isConnected,
   coalesce(oa.call_duration > 1, false) AS isPicked,
   coalesce(oa.call_duration >= 10 AND oa.classification NOT IN ${noResponse}, false) AS isMeaningful
 FROM (
@@ -589,6 +592,7 @@ function normaliseFunnel(rows) {
 
 function normaliseOutreach(rows) {
   for (const r of rows) {
+    r.isConnected = asBool(r.isConnected);
     r.isPicked = asBool(r.isPicked);
     r.isMeaningful = asBool(r.isMeaningful);
     if (r.inventoryId != null) r.inventoryId = String(r.inventoryId).trim() || null;

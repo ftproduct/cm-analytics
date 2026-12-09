@@ -1085,8 +1085,9 @@ const rateOf = (n, d) => pct(n, d);
 function funnelSlice(calls, manual) {
   const created = new Set();
   const placed = new Set();
-  let picked = 0, meaningful = 0, found = 0;
+  let picked = 0, meaningful = 0, connected = 0, found = 0;
   for (const c of calls) {
+    if (c.isConnected) connected++;
     if (c.isPicked) picked++;
     if (c.isMeaningful) meaningful++;
     if (c.inventoryId != null && c.inventoryId !== '') {
@@ -1097,11 +1098,14 @@ function funnelSlice(calls, manual) {
     }
   }
   const ai = {
-    called: calls.length, picked, meaningful,
+    called: calls.length, connected, picked, meaningful,
     created: created.size, placed: placed.size,
-    pickRate: rateOf(picked, calls.length),
-    meaningfulRate: rateOf(meaningful, calls.length),
+    // Same denominators as the Metabase card: pick rate counts any recorded
+    // duration (call_duration >= 0), not just calls_picked (> 1s).
+    pickRate: rateOf(connected, calls.length),
+    meaningfulRate: rateOf(meaningful, connected),
     callToInventoryRate: rateOf(created.size, calls.length),
+    meaningfulToInventoryRate: rateOf(created.size, meaningful),
     placedRate: rateOf(placed.size, created.size)
   };
   const man = {
@@ -1111,11 +1115,12 @@ function funnelSlice(calls, manual) {
   };
   man.placedRate = rateOf(man.placed, man.created);
   const total = {
-    called: ai.called, picked, meaningful,
+    called: ai.called, connected, picked, meaningful,
     created: ai.created + man.created,
     placed: ai.placed + man.placed,
     pickRate: ai.pickRate, meaningfulRate: ai.meaningfulRate,
-    callToInventoryRate: ai.callToInventoryRate
+    callToInventoryRate: ai.callToInventoryRate,
+    meaningfulToInventoryRate: ai.meaningfulToInventoryRate
   };
   total.placedRate = rateOf(total.placed, total.created);
   return { ...total, channels: { 'AI called': ai, Manual: man }, linkedIds: created.size, linkedFound: found };
