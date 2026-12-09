@@ -1186,8 +1186,14 @@
   function funnelGridRows(total, lanes) {
     const out = [];
     const add = (label, slice) => {
-      out.push({ slice: label, channel: 'All', ...slice });
-      for (const c of ['AI called', 'Manual']) out.push({ slice: label, channel: c, ...slice.channels[c] });
+      // Call -> inventory divides inventory the calls created by calls, so it
+      // belongs to the AI row alone. On All it would pair AI-only inventory with
+      // a Created that also counts PSA-entered inventory.
+      out.push({ slice: label, channel: 'All', ...slice, callToInventoryRate: null });
+      for (const c of ['AI called', 'Manual']) {
+        const ch = slice.channels[c];
+        out.push({ slice: label, channel: c, ...ch, callToInventoryRate: c === 'AI called' ? ch.callToInventoryRate : null });
+      }
     };
     add('All inventory', total);
     for (const k of FUNNEL_LANES) {
@@ -1203,7 +1209,7 @@
     { key: 'created', label: 'Created', align: 'right', format: F.int },
     { key: 'aiCreated', label: 'AI', align: 'right', format: F.int },
     { key: 'manualCreated', label: 'Manual', align: 'right', format: F.int },
-    { key: 'callToInventoryRate', label: 'Call → inventory %', align: 'right', format: F.pct },
+    { key: 'callToInventoryRate', label: 'AI call → inventory %', align: 'right', format: F.pct },
     { key: 'placed', label: 'Placed', align: 'right', format: F.int },
     { key: 'aiPlaced', label: 'AI', align: 'right', format: F.int },
     { key: 'manualPlaced', label: 'Manual', align: 'right', format: F.int },
@@ -1236,7 +1242,7 @@
         `<span class="tile-note">AI ${F.int(ai.placed)} · Manual ${F.int(man.placed)}</span>`),
       tile('Pick rate', F.pct(c.pickRate),
         `<span class="tile-note">Meaningful answer ${F.pct(c.meaningfulRate)} of connected calls</span>`),
-      tile('Call → inventory', F.pct(c.callToInventoryRate),
+      tile('AI call → inventory', F.pct(c.callToInventoryRate),
         `<span class="tile-note">${F.int(ai.created)} AI inventories from ${F.int(c.called)} calls (not the ${F.int(c.created)} created, which also has ${F.int(man.created)} PSA-entered) · ${F.pct(c.meaningfulToInventoryRate)} of meaningful</span>`),
       tile('Placed % of created', F.pct(c.placedRate),
         `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`)
@@ -1265,6 +1271,9 @@
       notes.push(`${escapeHtml(t.linkedOnlyFilters.map(k => CHIP_LABEL[k] || k).join(', '))} can only be read for calls that created inventory, so the Called count excludes the rest.`);
     }
     const r = t.reconcile;
+    if (r && r.callsWithInventoryId > 0) {
+      notes.push(`Call → inventory link: ${F.int(r.callsWithInventoryId)} inventory ids on calls, ${F.int(r.foundInInventory)} found in the inventory table. AI placed is read from those inventory rows, so ids that are not found count as created but cannot show as placed.`);
+    }
     if (r && r.aiInventoryRows !== r.callsWithInventoryId) {
       notes.push(`AI inventory: ${F.int(r.callsWithInventoryId)} inventories are named by calls in this range, while the inventory table has ${F.int(r.aiInventoryRows)} created by AI calling in the same range. Created (AI) counts the ones named by calls; the two differ when calls and inventory fall on different days or an AI inventory is not linked to a call.`);
     }
@@ -1314,7 +1323,7 @@
       { key: 'channel', label: 'Channel', format: escapeHtml },
       { key: 'called', label: 'Called', align: 'right', format: dash },
       { key: 'created', label: 'Created', align: 'right', format: F.int },
-      { key: 'callToInventoryRate', label: 'Call → inventory %', align: 'right', format: F.pct },
+      { key: 'callToInventoryRate', label: 'AI call → inventory %', align: 'right', format: F.pct },
       { key: 'placed', label: 'Placed', align: 'right', format: F.int },
       { key: 'placedRate', label: 'Placed % of created', align: 'right', format: F.pct }
     ];
