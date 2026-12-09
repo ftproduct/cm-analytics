@@ -1123,6 +1123,9 @@ function funnelSlice(calls, manual) {
     meaningfulToInventoryRate: ai.meaningfulToInventoryRate
   };
   total.placedRate = rateOf(total.placed, total.created);
+  // All inventory created (AI + PSA-entered) per call -- the All row's reading.
+  // callToInventoryRate stays AI-only: inventory the calls themselves created.
+  total.createdPerCallRate = rateOf(total.created, ai.called);
   return { ...total, channels: { 'AI called': ai, Manual: man }, linkedIds: created.size, linkedFound: found };
 }
 

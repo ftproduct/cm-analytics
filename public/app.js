@@ -1186,10 +1186,9 @@
   function funnelGridRows(total, lanes) {
     const out = [];
     const add = (label, slice) => {
-      // Call -> inventory divides inventory the calls created by calls, so it
-      // belongs to the AI row alone. On All it would pair AI-only inventory with
-      // a Created that also counts PSA-entered inventory.
-      out.push({ slice: label, channel: 'All', ...slice, callToInventoryRate: null });
+      // All row: every inventory created / calls. AI row: only the inventory the
+      // calls created / calls. Manual has no calls, so no rate.
+      out.push({ slice: label, channel: 'All', ...slice, callToInventoryRate: slice.createdPerCallRate });
       for (const c of ['AI called', 'Manual']) {
         const ch = slice.channels[c];
         out.push({ slice: label, channel: c, ...ch, callToInventoryRate: c === 'AI called' ? ch.callToInventoryRate : null });
@@ -1242,7 +1241,7 @@
         `<span class="tile-note">AI ${F.int(ai.placed)} · Manual ${F.int(man.placed)}</span>`),
       tile('Pick rate', F.pct(c.pickRate),
         `<span class="tile-note">Meaningful answer ${F.pct(c.meaningfulRate)} of connected calls</span>`),
-      tile('AI call → inventory', F.pct(c.callToInventoryRate),
+      tile('AI call → inventory', F.pct(ai.callToInventoryRate),
         `<span class="tile-note">${F.int(ai.created)} AI inventories from ${F.int(c.called)} calls (not the ${F.int(c.created)} created, which also has ${F.int(man.created)} PSA-entered) · ${F.pct(c.meaningfulToInventoryRate)} of meaningful</span>`),
       tile('Placed % of created', F.pct(c.placedRate),
         `<span class="tile-note">AI ${F.pct(ai.placedRate)} · Manual ${F.pct(man.placedRate)}</span>`)

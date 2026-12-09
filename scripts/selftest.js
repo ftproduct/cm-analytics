@@ -472,6 +472,13 @@ console.log('\ninventory calling funnel');
     assert.strictEqual(t.total.meaningfulToInventoryRate, 100, 'meaningful_call_to_inventory_pct = inventory created / meaningful');
   });
 
+  check('the All row reads all inventory created per call; AI reads only what the calls created', () => {
+    const t = run('invFunnel');
+    assert.strictEqual(t.total.createdPerCallRate, Math.round((t.total.created / t.total.called) * 1000) / 10);
+    assert.strictEqual(t.total.channels['AI called'].callToInventoryRate, Math.round((t.total.channels['AI called'].created / t.total.called) * 1000) / 10);
+    assert.ok(t.total.createdPerCallRate > t.total.channels['AI called'].callToInventoryRate, 'PSA-entered inventory is in the All numerator');
+  });
+
   check('power / non power / untagged lanes add up to the total at every stage', () => {
     const t = run('invFunnel');
     const sum = k => Object.values(t.lanes).reduce((n, l) => n + l[k], 0);
