@@ -1252,40 +1252,43 @@
   // call data ends, which chips were left out, and whether the call -> inventory
   // link resolved.
   function funnelNotes(t) {
-    if (!t || t.error || t.unavailable) return '';
-    const notes = [];
+    if (!t || t.error || t.unavailable) return { warn: '', info: '' };
+    const warn = [];
+    const info = [];
     if (t.callsError) {
-      notes.push(`The AI-calling query failed on the last sync, so Called is not zero, it is missing: ${escapeHtml(t.callsError)}`);
+      warn.push(`The AI-calling query failed on the last sync, so Called is not zero, it is missing: ${escapeHtml(t.callsError)}`);
     } else if (t.inventoryError) {
-      notes.push(`The inventory query failed on the last sync, so Created and Placed for Manual are missing: ${escapeHtml(t.inventoryError)}`);
+      warn.push(`The inventory query failed on the last sync, so Created and Placed for Manual are missing: ${escapeHtml(t.inventoryError)}`);
     } else if (t.callsMissing) {
-      notes.push('This snapshot has no AI-calling data, so Called is empty. Press Sync.');
+      warn.push('This snapshot has no AI-calling data, so Called is empty. Press Sync.');
     } else if (t.callsThrough && State.filters.to && State.filters.to > t.callsThrough) {
-      notes.push(`AI-calling data in Databricks ends on ${escapeHtml(t.callsThrough)}. Calls after that date are not in the table yet, so Called and the AI numbers are short for the later part of this range.`);
+      warn.push(`AI-calling data in Databricks ends on ${escapeHtml(t.callsThrough)}. Calls after that date are not in the table yet, so Called and the AI numbers are short for the later part of this range.`);
     }
     if (t.ignoredFilters?.length) {
-      notes.push(`Not applied on this tab: ${escapeHtml(t.ignoredFilters.map(k => CHIP_LABEL[k] || k).join(', '))}. These describe a demand, not inventory.`);
+      info.push(`Not applied on this tab: ${escapeHtml(t.ignoredFilters.map(k => CHIP_LABEL[k] || k).join(', '))}. These describe a demand, not inventory.`);
     }
     if (t.linkedOnlyFilters?.length) {
-      notes.push(`${escapeHtml(t.linkedOnlyFilters.map(k => CHIP_LABEL[k] || k).join(', '))} can only be read for calls that created inventory, so the Called count excludes the rest.`);
+      info.push(`${escapeHtml(t.linkedOnlyFilters.map(k => CHIP_LABEL[k] || k).join(', '))} can only be read for calls that created inventory, so the Called count excludes the rest.`);
     }
     const r = t.reconcile;
     if (r && r.callsWithInventoryId > 0) {
-      notes.push(`Call → inventory link: ${F.int(r.callsWithInventoryId)} inventory ids on calls, ${F.int(r.foundInInventory)} found in the inventory table. AI placed is read from those inventory rows, so ids that are not found count as created but cannot show as placed.`);
+      info.push(`Call → inventory link: ${F.int(r.callsWithInventoryId)} inventory ids on calls, ${F.int(r.foundInInventory)} found in the inventory table. AI placed is read from those inventory rows, so ids that are not found count as created but cannot show as placed or be tagged.`);
     }
     if (r && r.aiInventoryRows !== r.callsWithInventoryId) {
-      notes.push(`AI inventory: ${F.int(r.callsWithInventoryId)} inventories are named by calls in this range, while the inventory table has ${F.int(r.aiInventoryRows)} created by AI calling in the same range. Created (AI) counts the ones named by calls; the two differ when calls and inventory fall on different days or an AI inventory is not linked to a call.`);
+      info.push(`AI inventory: ${F.int(r.callsWithInventoryId)} inventories are named by calls in this range, while the inventory table has ${F.int(r.aiInventoryRows)} created by AI calling in the same range. Created (AI) counts the ones named by calls.`);
     }
-    if (r && r.callsWithInventoryId > 0 && r.foundInInventory < r.callsWithInventoryId) {
-      notes.push(`${F.int(r.callsWithInventoryId - r.foundInInventory)} of ${F.int(r.callsWithInventoryId)} inventory ids on calls were not found in the inventory table, so they count as created but cannot be tagged or checked for placement.`);
-    }
-    return notes.map(n => `<p class="panel-note">${n}</p>`).join('');
+    const p = list => list.map(n => `<p class="panel-note">${n}</p>`).join('');
+    return {
+      warn: p(warn),
+      info: info.length ? `<details class="panel-note"><summary>Data checks (${info.length})</summary>${p(info)}</details>` : ''
+    };
   }
 
   async function renderInvFunnel() {
     $('#main').innerHTML = `
       <div id="funnelNote"></div>
       <div class="tile-row" id="tiles"><div class="loading">Loading…</div></div>
+      <div id="funnelInfo"></div>
       <div class="panel-grid">
         ${panel('All inventory', 'Called is AI calls only. Created is AI inventory from those calls plus inventory PSAs entered. Placed = inventory status PLACED.', { span: 4, body: 'fAll' })}
         ${panel('AI called', 'AI calls → the inventory they created → placed. Created counts distinct inventory ids on the calls.', { span: 4, body: 'fAi' })}
@@ -1311,7 +1314,9 @@
     const R = res.results;
 
     renderFunnelTiles(R.funnel);
-    $('#funnelNote').innerHTML = funnelNotes(R.funnel);
+    const notes = funnelNotes(R.funnel);
+    $('#funnelNote').innerHTML = notes.warn;
+    $('#funnelInfo').innerHTML = notes.info;
 
     fill('fAll', R.funnel, (host, p) => Charts.funnelChart(host, p.stages));
     fill('fAi', R.funnel, (host, p) => Charts.funnelChart(host, p.channelStages['AI called']));
