@@ -1254,7 +1254,6 @@
   function funnelNotes(t) {
     if (!t || t.error || t.unavailable) return { warn: '', info: '' };
     const warn = [];
-    const info = [];
     if (t.callsError) {
       warn.push(`The AI-calling query failed on the last sync, so Called is not zero, it is missing: ${escapeHtml(t.callsError)}`);
     } else if (t.inventoryError) {
@@ -1264,24 +1263,8 @@
     } else if (t.callsThrough && State.filters.to && State.filters.to > t.callsThrough) {
       warn.push(`AI-calling data in Databricks ends on ${escapeHtml(t.callsThrough)}. Calls after that date are not in the table yet, so Called and the AI numbers are short for the later part of this range.`);
     }
-    if (t.ignoredFilters?.length) {
-      info.push(`Not applied on this tab: ${escapeHtml(t.ignoredFilters.map(k => CHIP_LABEL[k] || k).join(', '))}. These describe a demand, not inventory.`);
-    }
-    if (t.linkedOnlyFilters?.length) {
-      info.push(`${escapeHtml(t.linkedOnlyFilters.map(k => CHIP_LABEL[k] || k).join(', '))} can only be read for calls that created inventory, so the Called count excludes the rest.`);
-    }
-    const r = t.reconcile;
-    if (r && r.callsWithInventoryId > 0) {
-      info.push(`Call → inventory link: ${F.int(r.callsWithInventoryId)} inventory ids on calls, ${F.int(r.foundInInventory)} found in the inventory table. AI placed is read from those inventory rows, so ids that are not found count as created but cannot show as placed or be tagged.`);
-    }
-    if (r && r.aiInventoryRows !== r.callsWithInventoryId) {
-      info.push(`AI inventory: ${F.int(r.callsWithInventoryId)} inventories are named by calls in this range, while the inventory table has ${F.int(r.aiInventoryRows)} created by AI calling in the same range. Created (AI) counts the ones named by calls.`);
-    }
     const p = list => list.map(n => `<p class="panel-note">${n}</p>`).join('');
-    return {
-      warn: p(warn),
-      info: info.length ? `<details class="panel-note"><summary>Data checks (${info.length})</summary>${p(info)}</details>` : ''
-    };
+    return { warn: p(warn), info: '' };
   }
 
   async function renderInvFunnel() {
