@@ -511,6 +511,13 @@ console.log('\ninventory calling funnel');
     assert.strictEqual(noCalls.callsMissing, true, 'missing call data must be flagged, not shown as zero calls');
   });
 
+  check('a failed call query is reported with its error, never shown as zero calls', () => {
+    const t = run('invFunnel', {}, f, { ...dataset, outreach: null, outreachError: 'PERMISSION_DENIED: no SELECT on table' });
+    assert.strictEqual(t.callsMissing, true);
+    assert.match(t.callsError, /PERMISSION_DENIED/);
+    assert.ok(t.total.created > 0, 'inventory must still render when only the calls failed');
+  });
+
   check('the response says where the call data ends', () => {
     const t = run('invFunnel', {}, f, { ...dataset, outreachLatest: '2026-10-29' });
     assert.strictEqual(t.callsThrough, '2026-10-29');

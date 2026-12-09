@@ -1249,7 +1249,11 @@
   function funnelNotes(t) {
     if (!t || t.error || t.unavailable) return '';
     const notes = [];
-    if (t.callsMissing) {
+    if (t.callsError) {
+      notes.push(`The AI-calling query failed on the last sync, so Called is not zero, it is missing: ${escapeHtml(t.callsError)}`);
+    } else if (t.inventoryError) {
+      notes.push(`The inventory query failed on the last sync, so Created and Placed for Manual are missing: ${escapeHtml(t.inventoryError)}`);
+    } else if (t.callsMissing) {
       notes.push('This snapshot has no AI-calling data, so Called is empty. Press Sync.');
     } else if (t.callsThrough && State.filters.to && State.filters.to > t.callsThrough) {
       notes.push(`AI-calling data in Databricks ends on ${escapeHtml(t.callsThrough)}. Calls after that date are not in the table yet, so Called and the AI numbers are short for the later part of this range.`);

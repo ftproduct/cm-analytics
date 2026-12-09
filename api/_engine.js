@@ -1145,6 +1145,9 @@ function runFunnelSpec(spec, full) {
   const inv = full.invFunnel;
   const calls = callRows(full);
   if (!Array.isArray(inv) && !Array.isArray(calls)) {
+    if (full.outreachError || full.invFunnelError) {
+      return { needsSync: true, rows: [], unavailable: `The last sync could not load this tab's data. ${[full.invFunnelError && 'Inventory: ' + full.invFunnelError, full.outreachError && 'AI calls: ' + full.outreachError].filter(Boolean).join(' | ')}` };
+    }
     return { needsSync: true, rows: [], unavailable: 'This tab needs inventory and AI-calling data that the last sync did not pull. Press Sync to load it.' };
   }
   const f = spec.filters || {};
@@ -1155,7 +1158,10 @@ function runFunnelSpec(spec, full) {
   const linkedOnly = FUNNEL_LINKED_ONLY.filter(k => Array.isArray(f[k]) && f[k].length);
   const callsThrough = full.outreachLatest || null;
   const callsMissing = !Array.isArray(calls);
-  const common = { ignoredFilters: ignored, linkedOnlyFilters: linkedOnly, callsThrough, callsMissing };
+  const common = {
+    ignoredFilters: ignored, linkedOnlyFilters: linkedOnly, callsThrough, callsMissing,
+    callsError: full.outreachError || null, inventoryError: full.invFunnelError || null
+  };
 
   switch (spec.kind) {
     case 'invFunnel': {

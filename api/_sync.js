@@ -661,8 +661,12 @@ async function runSync(opts = {}) {
     demand: normalise(demand.rows, 'isFulfilled'),
     inventory: normalise(inventory.rows, 'isConverted'),
     bids: normalise(bids.rows, 'isConverted'),
-    invFunnel: normaliseFunnel(invFunnel.rows),
-    outreach: normaliseOutreach(outreach.rows),
+    // A failed query is null, not an empty list: the engine reads an empty list
+    // as "no calls", which is a finding, and null as "this did not load".
+    invFunnel: invFunnelError ? null : normaliseFunnel(invFunnel.rows),
+    invFunnelError: invFunnelError || undefined,
+    outreach: outreachError ? null : normaliseOutreach(outreach.rows),
+    outreachError: outreachError || undefined,
     outreachLatest,
     // Metabase 1190 inventory-match funnel (Exact / Origin share these stages).
     funnelStages: S.getSchema().inventory.funnelStages || [
@@ -678,8 +682,8 @@ async function runSync(opts = {}) {
     demand: dataset.demand.length >= limit,
     inventory: dataset.inventory.length >= limit,
     bids: dataset.bids.length >= limit,
-    invFunnel: dataset.invFunnel.length >= limit,
-    outreach: dataset.outreach.length >= limit
+    invFunnel: (dataset.invFunnel || []).length >= limit,
+    outreach: (dataset.outreach || []).length >= limit
   };
 
   const meta = await store.writeSnapshot(dataset, {
@@ -690,15 +694,15 @@ async function runSync(opts = {}) {
       demand: dataset.demand.length,
       inventory: dataset.inventory.length,
       bids: dataset.bids.length,
-      invFunnel: dataset.invFunnel.length,
-      outreach: dataset.outreach.length
+      invFunnel: (dataset.invFunnel || []).length,
+      outreach: (dataset.outreach || []).length
     },
     covers: {
       demandFrom: earliest(dataset.demand),
       inventoryFrom: earliest(dataset.inventory),
       bidsFrom: earliest(dataset.bids),
-      invFunnelFrom: earliest(dataset.invFunnel),
-      outreachFrom: earliest(dataset.outreach)
+      invFunnelFrom: earliest(dataset.invFunnel || []),
+      outreachFrom: earliest(dataset.outreach || [])
     },
     truncated: truncated.demand || truncated.inventory || truncated.bids || truncated.invFunnel || truncated.outreach ? truncated : null,
     inventoryError: inventoryError || undefined,
